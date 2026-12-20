@@ -6,7 +6,7 @@ const CH = Object.freeze({
   PLANNING:   {label:"大纲设计中", icon:"🧭", cls:"b-PLANNING",   busy:true},
   GENERATING: {label:"正文撰写中", icon:"✍️", cls:"b-GENERATING", busy:true},
   REVIEWING:  {label:"审查中",    icon:"🔍", cls:"b-REVIEWING",  busy:true},
-  DRAFT_READY:{label:"草稿就绪",  icon:"📄", cls:"b-DRAFT_READY",busy:false},
+  DRAFT_READY:{label:"已批准",  icon:"📄", cls:"b-DRAFT_READY",busy:false},
   WAITING_APPROVAL:{label:"待批准",icon:"⏳", cls:"b-WAITING_APPROVAL",busy:false},
   EXPORTED:   {label:"已导出",    icon:"📦", cls:"b-EXPORTED",   busy:false},
   PUBLISHED_MANUALLY:{label:"已发布",icon:"🚀",cls:"b-PUBLISHED_MANUALLY",busy:false},
@@ -136,14 +136,18 @@ function setConn(ok){
 }
 
 /* ---------------- http ---------------- */
-function token(){return (localStorage.getItem("novelAuthToken")||"").trim();}
+try{localStorage.removeItem("novelAuthToken");}catch(_){}
+function token(){
+  try{return (sessionStorage.getItem("novelAuthToken")||"").trim();}catch(_){return "";}
+}
 async function request(u,o){
   o=o||{};
   const headers=Object.assign({},o.headers||{});
   const t=token();
   if(t&&!headers["Authorization"])headers["Authorization"]="Bearer "+t;
   if(o.body!==undefined&&!headers["Content-Type"])headers["Content-Type"]="application/json";
-  const opts=Object.assign({},o);opts.headers=headers;
+  if(!u.startsWith("/api/"))throw new Error("请使用本站 API 路径");
+  const opts=Object.assign({},o,{headers,mode:"same-origin",redirect:"error",cache:"no-store"});
   let r;try{r=await fetch(u,opts);}catch(e){const er=new Error("无法连接本地服务端（"+e.message+"）");er.network=true;throw er;}
   let data=null;try{data=await r.json();}catch(_){}
   if(!r.ok){const e=new Error((data&&(data.message||data.code))||("HTTP "+r.status));e.status=r.status;e.data=data||{};throw e;}
@@ -198,7 +202,7 @@ async function ensureDetail(cid){
   if(cached)return cached;
   try{
     const full=await api("/api/chapters/"+cid);
-    if(!full)return null;
+    if(!full||full.id!==cid||full.novel_id!==state.novel?.id||state.selected!==cid)return null;
     full.content_length=(full.content||"").length;
     state.detail={id:cid,chapter:full};
     const idx=state.chapters.findIndex(function(x){return x.id===cid;});
@@ -251,14 +255,14 @@ function ensureEventStream(){
   (async function(){
     try{
       const url="/api/events?novel_id="+encodeURIComponent(nid)+"&since="+(state.ev.since||0);
-      const resp=await fetch(url,{headers:eventAuthHeaders(),signal:ctrl.signal});
+      const resp=await fetch(url,{headers:eventAuthHeaders(),signal:ctrl.signal,mode:"same-origin",redirect:"error",cache:"no-store"});
       if(!resp.ok||!resp.body)throw new Error("events HTTP "+resp.status);
       const reader=resp.body.getReader();
       const dec=new TextDecoder();
       let buf="";
       for(;;){
         const {done,value}=await reader.read();
-        if(done)break;
+        if(done||ctrl.signal.aborted||state.ev.ctrl!==ctrl)break;
         buf+=dec.decode(value,{stream:true});
         let i;
         while((i=buf.indexOf("\n\n"))>=0){
@@ -283,9 +287,18 @@ function scheduleRefresh(){
   setTimeout(function(){state.refreshPending=false;refresh(true);},200);
 }
 function handleEvent(ev){
-  if(!ev||!ev.id)return;
+  if(!ev||!ev.id||ev.id<=state.ev.since||!state.novel)return;
+  if(ev.novel_id&&ev.novel_id!==state.novel.id)return;
   state.ev.since=Math.max(state.ev.since||0,ev.id);
   const p=ev.payload||{};
+  if(ev.type==="llm.delta"||ev.type==="llm.text"){
+    const id=JSON.stringify([p.chapter,p.job_id,p.generation,p.attempt]);
+    if(state.streaming.id!==id){
+      stopRevealTicker();
+      state.streaming={id,active:false,chapter:p.chapter,chars:0};
+      state.reveal={chapter:0,full:null,shown:0};
+    }
+  }
   if(ev.type==="llm.delta"){
     state.streaming.active=true;
     state.streaming.chapter=p.chapter||state.streaming.chapter;
@@ -567,6 +580,7 @@ function renderBible(){
   $("bibleVersion").textContent=n?("v"+n.story_bible_version+" · 更新于 "+timeAgo(n.updated_at)):"";
   $("saveBible").disabled=!n;
   if(n&&!state.bibleDirty&&document.activeElement!==$("bible")){
+    state.editBibleVersion=n.story_bible_version;
     $("bible").value=JSON.stringify(n.story_bible||{},null,2);
     if(state.bibleForm)renderBibleForm();
   }
@@ -593,16 +607,16 @@ function renderProse(text){
 }
 function chapterActions(c){
   const acts=[];
-  const editable=["WAITING_APPROVAL","DRAFT_READY","EXPORTED","FAILED"];
+  const editable=["WAITING_APPROVAL","DRAFT_READY","FAILED"];
   acts.push('<button class="btn xs ghost" title="查看本章草稿版本并回滚" onclick="openDraftHistory(\''+esc(c.id)+'\')">📑 历史</button>');
   acts.push('<button class="btn xs ghost" title="回放本章最近一次生成的事件与打字机效果" onclick="openRunReplay(\''+esc(c.id)+'\',\''+esc(c.novel_id)+'\','+c.number+')">🎞 回放</button>');
   if(hasBody(c)&&editable.indexOf(c.status)>=0&&c.status!=="PUBLISHED_MANUALLY")
     acts.push('<button class="btn xs" onclick="openEdit(\''+esc(c.id)+'\')">✏️ 编辑正文</button>');
-  if(hasBody(c)&&c.status!=="PUBLISHED_MANUALLY"&&c.status!=="CANCELLED")
+  if(hasBody(c)&&editable.includes(c.status))
     acts.push('<button class="btn xs" onclick="act(\'/api/chapters/'+esc(c.id)+'/review\',\'{}\',\'重新审查\',\'重新审查完成\')">🔍 重新审查</button>');
-  if(hasBody(c)&&(c.status==="WAITING_APPROVAL"||c.status==="DRAFT_READY")&&c.review&&c.review.passed)
+  if(hasBody(c)&&c.status==="WAITING_APPROVAL"&&c.review&&c.review.passed)
     acts.push('<button class="btn xs success" onclick="act(\'/api/chapters/'+esc(c.id)+'/approve\',\'{}\',\'批准\',\'已批准\')">✅ 批准</button>');
-  if(hasBody(c)&&(c.status==="WAITING_APPROVAL"||c.status==="DRAFT_READY"||c.status==="EXPORTED")&&c.review&&c.review.passed){
+  if(hasBody(c)&&(c.status==="DRAFT_READY"||c.status==="EXPORTED")&&c.review&&c.review.passed){
     acts.push('<button class="btn xs" onclick="exportChapter(\''+esc(c.id)+'\',\''+esc(c.novel_id)+'\','+c.number+',\'txt\')">TXT</button>');
     acts.push('<button class="btn xs" onclick="exportChapter(\''+esc(c.id)+'\',\''+esc(c.novel_id)+'\','+c.number+',\'md\')">MD</button>');
     acts.push('<button class="btn xs" onclick="exportChapter(\''+esc(c.id)+'\',\''+esc(c.novel_id)+'\','+c.number+',\'json\')">JSON</button>');
@@ -614,8 +628,8 @@ function chapterActions(c){
     acts.push('<button class="btn xs danger" onclick="retryChapter(\''+esc(c.novel_id)+'\','+c.number+')">↻ 重试生成</button>');
   const n=state.novel;
   const isBusy=!!(CH[c.status]&&CH[c.status].busy);
-  if(n&&!isBusy&&c.number>(n.current_chapter||0))
-    acts.push('<button class="btn xs danger" onclick="rewriteChapter(\''+esc(c.id)+'\')" title="删除本章全部内容并按 StoryBible 大纲重新生成">🗑 删除并重写</button>');
+  if(n&&!isBusy&&c.status!=="EXPORTED"&&c.number>(n.current_chapter||0))
+    acts.push('<button class="btn xs danger" onclick="rewriteChapter(\''+esc(c.id)+'\')" title="保留历史并排队生成新稿">重新生成</button>');
   return acts.join("");
 }
 function renderReader(){
@@ -713,6 +727,12 @@ function renderReader(){
 async function act(url,body,doing,done){
   try{
     toast((doing||"提交")+"…","info");
+    const chapterAction=url.match(/^\/api\/chapters\/([^/]+)\/(review|approve)$/);
+    if(chapterAction){
+      const current=chapterOf(chapterAction[1]);
+      if(!current?.updated_at||state.selected!==current.id)throw new Error("请重新打开章节后再试");
+      body=JSON.stringify({expectedUpdatedAt:current.updated_at});
+    }
     await api(url,{method:"POST",body:body||"{}"});
     toast(done||"操作成功","ok");
     await refresh(true);
@@ -772,41 +792,55 @@ async function retryChapter(nid,number){
   }catch(e){errToast(e);}
 }
 async function rewriteChapter(cid){
-  if(!confirm("确定删除本章全部内容并按 StoryBible 大纲重新生成吗？此操作不可撤销。"))return;
+  if(!confirm("确定重新生成本章吗？生成期间保留原正文，可在历史中查看旧稿。"))return;
   try{
-    await api("/api/chapters/"+cid+"/rewrite",{method:"POST",body:"{}"});
-    toast("已删除并重新排队生成","ok");
+    await api("/api/chapters/"+cid+"/rewrite",{method:"POST",body:JSON.stringify({expectedUpdatedAt:chapterOf(cid)?.updated_at})});
+    toast("已保留原稿并排队生成","ok");
     await refresh(true);
   }catch(e){errToast(e);}
+}
+async function downloadReceipt(result,filename){
+  if(!/^\/api\/exports\/[a-zA-Z0-9_-]+\/download$/.test(result.downloadUrl||""))throw new Error("交付文件链接无效");
+  const headers=eventAuthHeaders();
+  const response=await fetch(result.downloadUrl,{headers,mode:"same-origin",redirect:"error",cache:"no-store"});
+  if(!response.ok||response.headers.get("content-type")?.split(";")[0]!=="application/octet-stream"){
+    throw new Error("服务端已导出，但下载校验失败。请核对文件或重试下载。");
+  }
+  const url=URL.createObjectURL(await response.blob());
+  const a=document.createElement("a");
+  a.href=url;a.download=filename;document.body.appendChild(a);
+  try{a.click();}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 }
 async function exportBook(fmt){
   const n=state.novel;if(!n)return;
   try{
     const x=await api("/api/novels/"+n.id+"/export-book",{method:"POST",body:JSON.stringify({format:fmt})});
-    toast("已导出全本 "+fmt.toUpperCase()+"（含 "+x.chapters+" 章）→ "+x.path,"ok");
+    await downloadReceipt(x,"book-"+n.id+"."+fmt);
+    toast("已请求下载全本 "+fmt.toUpperCase()+"（含 "+x.chapters+" 章）","ok");
   }catch(e){errToast(e,"导出全本失败：");}
 }
 async function exportChapter(cid,nid,number,fmt){
   try{
-    const x=await api("/api/chapters/"+cid+"/export",{method:"POST",body:JSON.stringify({novelId:nid,chapterNumber:number,format:fmt})});
-    const fmtLabel={txt:"TXT",md:"Markdown",json:"JSON",docx:"DOCX"}[fmt]||fmt;
-    toast("已导出 "+fmtLabel+" → "+x.path,"ok");
-    await refresh(true);
+    const x=await api("/api/chapters/"+cid+"/export",{method:"POST",body:JSON.stringify({novelId:nid,chapterNumber:number,format:fmt,expectedUpdatedAt:chapterOf(cid)?.updated_at})});
+    try{
+      await downloadReceipt(x,"chapter-"+number+"-"+cid+"."+fmt);
+      toast("已请求下载 "+fmt.toUpperCase(),"ok");
+    }finally{await refresh(true);}
   }catch(e){errToast(e,"导出失败：");}
 }
 function openEdit(cid){
   return ensureDetail(cid).then(function(detail){
-    const c=detail||chapterOf(cid);
+    const c=detail;
     if(!c)return;
     openModal("✏️ 编辑正文（第 "+c.number+" 章）",
       '<label class="f">章节标题<input type="text" id="mTitle" value="'+esc(c.title||"")+'"></label>'+
       '<label class="f">正文（保存后自动进入待审查）<textarea id="mContent" rows="14" style="min-height:320px">'+esc(c.content||"")+'</textarea></label>',
-      [{label:"保存",primary:true,fn:function(){submitEdit(cid);}},
+      [{label:"保存",primary:true,fn:function(){submitEdit(cid,c.updated_at);}},
        {label:"取消",primary:false,fn:closeModal}]);
   });
 }
-async function submitEdit(cid){
-  const body={title:$("mTitle").value,content:$("mContent").value};
+async function submitEdit(cid,expectedUpdatedAt){
+  const body={expectedUpdatedAt,title:$("mTitle").value,content:$("mContent").value};
   try{
     await api("/api/chapters/"+cid,{method:"PATCH",body:JSON.stringify(body)});
     toast("草稿已保存，请重新审查","ok");
@@ -814,20 +848,21 @@ async function submitEdit(cid){
   }catch(e){errToast(e,"保存失败：");}
 }
 function openPublish(cid,nid,number){
+  const expectedUpdatedAt=chapterOf(cid)?.updated_at;
   openModal("🚀 人工发布确认（第 "+number+" 章）",
     '<p style="margin:0 0 12px;font-size:13.5px;color:var(--muted)">请先在目标平台（番茄小说等）手动上传本章导出稿，发布成功后再回来确认。</p>'+
     '<label class="f">发布平台（必填）<input type="text" id="pPlatform" placeholder="例如：番茄小说"></label>'+
     '<label class="f">操作人（必填）<input type="text" id="pOperator" value="local-user"></label>'+
     '<label class="f">外部链接（可选）<input type="text" id="pUrl" placeholder="https://…"></label>'+
     '<label class="f">备注（可选）<input type="text" id="pNotes"></label>',
-    [{label:"确认已发布",primary:true,fn:function(){submitPublish(cid,nid,number);}},
+    [{label:"确认已发布",primary:true,fn:function(){submitPublish(cid,nid,number,expectedUpdatedAt);}},
      {label:"取消",primary:false,fn:closeModal}]);
 }
-async function submitPublish(cid,nid,number){
+async function submitPublish(cid,nid,number,expectedUpdatedAt){
   const platform=$("pPlatform").value.trim();
   const operator=$("pOperator").value.trim();
   if(!platform||!operator)return toast("平台与操作人必填","warn");
-  const body={novelId:nid,chapterNumber:number,platform:platform,operator:operator,publishedAt:new Date().toISOString()};
+  const body={expectedUpdatedAt,novelId:nid,chapterNumber:number,platform:platform,operator:operator,publishedAt:new Date().toISOString()};
   if($("pUrl").value.trim())body.externalUrl=$("pUrl").value.trim();
   if($("pNotes").value.trim())body.notes=$("pNotes").value.trim();
   try{
@@ -1002,7 +1037,7 @@ async function rollbackDraft(i){
   if(dhCtx.c.status==="PUBLISHED_MANUALLY"){toast("已发布章节不可回滚","warn");return;}
   if(!confirm("确定回滚到 v"+v.version+" 吗？将生成新版本并需重新审查。"))return;
   try{
-    await api("/api/chapters/"+dhCtx.cid+"/rollback",{method:"POST",body:JSON.stringify({version:v.version})});
+    await api("/api/chapters/"+dhCtx.cid+"/rollback",{method:"POST",body:JSON.stringify({version:v.version,expectedUpdatedAt:dhCtx.c.updated_at})});
     toast("已回滚到 v"+v.version,"ok");
     closeModal();await refresh(true);
   }catch(e){errToast(e,"回滚失败：");}
@@ -1151,17 +1186,44 @@ function openModal(title,body,footBtns){
 }
 function closeModal(){$("modal").hidden=true;}
 /* ---------------- refresh & polling ---------------- */
+let refreshNumber=0;
+let requestedBook="";
+function clearBook(){
+  stopEventStream();
+  stopRevealTicker();
+  if(searchTimer)clearTimeout(searchTimer);
+  state.searchToken++;
+  state.ev.since=0;
+  state.streaming={active:false,chapter:0,chars:0};
+  state.reveal={chapter:0,full:null,shown:0};
+  state.detail={id:"",chapter:null};
+  state.novel=null;
+  state.selected=null;
+  state.chapters=[];state.jobs=[];state.usage=[];state.run=null;
+  state.chapterQuery="";state.searchHits=null;
+  state.editBibleVersion=null;state.sig="";
+  if($("chapterFilter"))$("chapterFilter").value="";
+  $("bible").value="";
+  renderAll();
+  updateBusyUI();
+}
 async function refresh(manual){
+  const sequence=++refreshNumber;
   try{
     const xs=await api("/api/novels");
-    const prev=state.novel?state.novel.id:"";
-    state.novels=xs;
+    if(sequence!==refreshNumber)return;
+    const prev=requestedBook||state.novel?.id||"";
     const pick=xs.find(function(x){return x.id===prev;})||(xs[0]||null);
+    if(state.novel&&state.novel.id!==pick?.id){
+      if(state.bibleDirty)throw new Error("当前小说已变化，请先复制未保存的设定");
+      clearBook();
+    }
+    state.novels=xs;
     $("novels").innerHTML=xs.length
       ? xs.map(function(n){return '<option value="'+esc(n.id)+'">'+esc(n.title)+'（已到第 '+esc(n.current_chapter)+' 章）</option>';}).join("")
       : '<option value="">（没有小说，请先新建）</option>';
     if(pick){
-      state.novel=pick;$("novels").value=pick.id;
+      $("novels").value=pick.id;
       const res=await Promise.all([
         api("/api/novels/"+pick.id),
         api("/api/novels/"+pick.id+"/chapters?light=1&limit=500"),
@@ -1169,6 +1231,8 @@ async function refresh(manual){
         api("/api/novels/"+pick.id+"/usage"),
         api("/api/novels/"+pick.id+"/runs/latest")
       ]);
+      if(sequence!==refreshNumber||res[0].id!==pick.id)return;
+      requestedBook=pick.id;
       state.novel=res[0];state.chapters=res[1]||[];state.jobs=res[2]||[];state.usage=res[3]||[];
       state.run=(res[4]&&res[4].run)||null;
       const lastPos=readLast();
@@ -1189,7 +1253,15 @@ async function refresh(manual){
     if(sig!==state.sig||manual){state.sig=sig;renderAll();}
     updateBusyUI();
   }catch(e){
+    if(sequence!==refreshNumber)return;
     setConn(false);
+    if(e.status===401){
+      stopEventStream();
+      if(!state.bibleDirty&&$("modal").hidden){
+        clearBook();
+        state.novels=[];$("novels").innerHTML="";
+      }
+    }
     if(e.status===401)setBanner({kind:"config",title:"服务端要求访问凭证（401）",message:"请点击右上角 🔑 输入服务端配置的 NOVEL_AUTH_TOKEN 并保存。",fix:"密钥由部署方提供；保存后凭证会自动附加到每个请求。"});
     else if(e.network||e.status===undefined)
       setBanner({kind:"offline",title:"无法连接本地服务端",message:"请确认服务端进程已在运行。",fix:"在项目根目录运行：python3 -m novel_agent.server\n（另开一个终端运行：python3 -m novel_agent.worker）"});
@@ -1217,7 +1289,7 @@ async function pollTick(){
 /* ---------------- theme ---------------- */
 function applyTheme(t){
   document.documentElement.dataset.theme=t;
-  localStorage.setItem("theme",t);
+  try{localStorage.setItem("theme",t);}catch(_){}
   $("themeBtn").textContent=t==="dark"?"☀️":"🌙";
 }
 $("themeBtn").addEventListener("click",function(){
@@ -1225,22 +1297,24 @@ $("themeBtn").addEventListener("click",function(){
   applyTheme(cur==="dark"?"light":"dark");
 });
 (function initTheme(){
-  const saved=localStorage.getItem("theme");
+  let saved=null;try{saved=localStorage.getItem("theme");}catch(_){}
   if(saved)return applyTheme(saved);
   applyTheme(window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");
 })();
 /* ---------------- auth ---------------- */
 $("authToken").value=token();
-$("saveToken").addEventListener("click",function(){
-  localStorage.setItem("novelAuthToken",$("authToken").value.trim());
-  $("connDetails").open=false;
-  toast("访问凭证已保存","ok");
-  resetBanner();stopEventStream();refresh(true);
-});
-$("clearToken").addEventListener("click",function(){
-  localStorage.removeItem("novelAuthToken");$("authToken").value="";
-  toast("已清除访问凭证","info");resetBanner();stopEventStream();refresh(true);
-});
+function reconnect(value){
+  const unsaved=state.bibleDirty||!$("modal").hidden||["newTitle","newGenre","newVolume","newBible"].some(id=>$(id).value.trim());
+  if(unsaved&&!window.confirm("切换凭证会丢弃未保存的草稿。确认继续？"))return;
+  try{
+    if(value)sessionStorage.setItem("novelAuthToken",value);
+    else sessionStorage.removeItem("novelAuthToken");
+  }catch(_){toast("无法访问本页会话存储，请在浏览器中允许会话存储后重试","err");return;}
+  stopEventStream();
+  window.location.reload();
+}
+$("saveToken").addEventListener("click",function(){reconnect($("authToken").value.trim());});
+$("clearToken").addEventListener("click",function(){reconnect("");});
 $("authToken").addEventListener("click",function(e){e.stopPropagation();});
 $("connDetails").addEventListener("click",function(e){e.stopPropagation();});
 
@@ -1294,10 +1368,13 @@ $("saveBible").addEventListener("click",async function(){
   }else{
     try{obj=JSON.parse($("bible").value);}catch(e){return toast("JSON 语法错误："+e.message,"err");}
   }
-  if(typeof obj!=="object"||Array.isArray(obj))return toast("StoryBible 必须是 JSON 对象","warn");
+  if(!obj||typeof obj!=="object"||Array.isArray(obj))return toast("StoryBible 必须是 JSON 对象","warn");
   try{
-    const r=await api("/api/novels/"+n.id+"/story-bible",{method:"PATCH",body:JSON.stringify({storyBible:obj})});
-    state.bibleDirty=false;
+    const r=await api("/api/novels/"+n.id+"/story-bible",{method:"PATCH",body:JSON.stringify({storyBible:obj,expectedBibleVersion:state.editBibleVersion??n.story_bible_version})});
+    if(state.novel?.id!==n.id)return;
+    state.editBibleVersion=r.version;
+    try{state.bibleDirty=JSON.stringify(obj)!==JSON.stringify(state.bibleForm?collectBibleFromForm():JSON.parse($("bible").value));}
+    catch(_){state.bibleDirty=true;}
     toast("已保存 StoryBible 新版本 v"+(r&&r.version!==undefined?r.version:(n.story_bible_version+1)),"ok");
     await refresh(true);
   }catch(e){errToast(e,"保存失败：");}
@@ -1305,7 +1382,16 @@ $("saveBible").addEventListener("click",async function(){
 
 /* ---------------- novel bar ---------------- */
 /* ---------------- novel bar ---------------- */
-$("novels").addEventListener("change",function(){state.chapterQuery="";state.searchHits=null;if($("chapterFilter"))$("chapterFilter").value="";refresh(true);});
+$("novels").addEventListener("change",function(){
+  if(state.bibleDirty||!$("modal").hidden){
+    $("novels").value=state.novel?.id||"";
+    toast("请先保存或撤销当前编辑后再切书","warn");
+    return;
+  }
+  requestedBook=$("novels").value;
+  clearBook();
+  refresh(true);
+});
 $("chapterFilter").addEventListener("input",function(){
   state.chapterQuery=$("chapterFilter").value;
   state.searchHits=null;   // instant local filter first, server search after debounce
@@ -1344,7 +1430,7 @@ $("createNovel").addEventListener("click",async function(){
   if(!title)return toast("请填写书名","warn");
   try{
     let sb={};const raw=$("newBible").value.trim();
-    if(raw){sb=JSON.parse(raw);if(typeof sb!=="object"||Array.isArray(sb))throw Error("世界观必须是 JSON 对象");}
+    if(raw){sb=JSON.parse(raw);if(!sb||typeof sb!=="object"||Array.isArray(sb))throw Error("世界观必须是 JSON 对象");}
     await api("/api/novels",{method:"POST",body:JSON.stringify({title:title,genre:$("newGenre").value.trim(),volume:$("newVolume").value.trim(),storyBible:sb})});
     $("newTitle").value="";$("newGenre").value="";$("newVolume").value="";$("newBible").value="";
     closeNew();toast("小说《"+title+"》已创建","ok");
