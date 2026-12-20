@@ -124,6 +124,12 @@ class ServerBookExportTests(unittest.TestCase):
         self.assertIn("# 全本导出测试", text)
         self.assertIn("## 1. 开端", text)
         self.assertIn("第 1 章正文。", text)
+        with urllib.request.urlopen(self.base + result["downloadUrl"], timeout=5) as stream:
+            self.assertEqual(stream.read(), path.read_bytes())
+        path.write_text("corrupt", encoding="utf8")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(self.base + result["downloadUrl"], timeout=5)
+        self.assertEqual(caught.exception.code, 404)
 
     def test_book_export_txt_and_conflict_when_nothing_published(self):
         self._publish_chapter(content="正文甲。")

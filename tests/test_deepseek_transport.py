@@ -47,6 +47,25 @@ class DeepSeekTransportTests(unittest.TestCase):
         text,usage=client.complete('JSON only','Return ok')
         self.assertEqual(json.loads(text),{'ok':True}); self.assertEqual(usage['input_tokens'],2)
 
+    def test_missing_usage_is_not_reported_as_a_known_zero(self):
+        def open_local(*args, **kwargs):
+            return StreamResponse([stream_for()[0], b'data: [DONE]\n'])
+        _, usage = DeepSeekClient(self.config, open_local).complete("s", "u")
+        self.assertIs(usage["usage_known"], False)
+
+    def test_partial_answer_is_not_replayed_inside_transport(self):
+        calls = []
+
+        def opener(*args, **kwargs):
+            calls.append(True)
+            return StreamResponse([stream_for()[0]])
+
+        config = Config(base_url=self.config.base_url, model="test", max_retries=1)
+        with self.assertRaises(DeepSeekError) as err:
+            DeepSeekClient(config, opener).complete("s", "u")
+        self.assertEqual(err.exception.category, "stream_interrupted")
+        self.assertEqual(len(calls), 1)
+
     def test_http_401_and_400_are_classified(self):
         for status,category in ((401,'http_401'),(400,'http_400')):
             with self.subTest(status=status):

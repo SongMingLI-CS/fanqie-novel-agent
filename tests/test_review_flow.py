@@ -115,6 +115,43 @@ class StoreQueryTests(unittest.TestCase):
                      Config(data_dir=Path(self.tmp.name)), ROOT).process(job)
         return self.store.chapter(self.novel["id"], number)
 
+    def test_editing_an_inflight_generation_revokes_its_write_and_retry_rights(self):
+        for number, running in ((1, True), (2, False)):
+            nid = self.novel["id"]
+            queued, _ = self.store.create_job(nid, number)
+            job = self.store.claim_job() if running else queued
+            chapter = self.store.chapter(nid, number)
+            current = self.store.update_draft(
+                chapter["id"], {"content": "人工稿"}, expected_updated_at=chapter["updated_at"]
+            )
+            self.assertEqual(self.store.get_job(job["id"])["status"], "CANCELLED")
+            self.assertFalse(self.store.fail_job(job, "late error"))
+            self.assertIsNone(self.store.claim_job())
+            self.assertEqual(self.store.chapter_by_id(chapter["id"]), current)
+            with self.assertRaisesRegex(ValueError, "chapter_busy|chapter_changed_since_load"):
+                self.store.create_job(nid, number)
+
+    def test_manual_edit_during_a_rewrite_preserves_the_new_draft(self):
+        initial = self._generate(1, "第一段。\n\n第二段。")
+        self.store.rewrite_chapter(initial["id"])
+        job = self.store.claim_job()
+        self.store.update_draft(initial["id"], {"content": "更新稿"})
+        with self.assertRaisesRegex(ValueError, "job_lease_lost"):
+            self.store.set_generation_status(job, "REVIEWING")
+        self.assertFalse(self.store.fail_job(job, "late retry"))
+        self.assertEqual(self.store.chapter_by_id(initial["id"])["content"], "更新稿")
+        self.assertEqual(len(self.store.draft_history(initial["id"])), 2)
+        self.assertIsNone(self.store.claim_job())
+
+    def test_partial_usage_is_explicitly_unknown_even_with_zero_placeholders(self):
+        nid = self.novel["id"]
+        job, _ = self.store.create_job(nid, 1)
+        svc = NovelService(self.store, FakeClient(""), Config(data_dir=Path(self.tmp.name)), ROOT)
+        svc._observe(job, {"input_tokens": 0, "output_tokens": 0, "usage_known": False}, "chapter", 0)
+        svc._observe(job, {"input_tokens": 0, "output_tokens": 0}, "chapter", 0)
+        self.assertEqual([row["usage_known"] for row in self.store.usage(nid)], [1, 0])
+        self.assertEqual(self.store.usage_series(1)[0]["unknown_requests"], 1)
+
     def test_recent_is_bounded_and_excludes_self_on_request(self):
         for number in range(1, 6):
             self._generate(number, "第 %d 章正文。\n\n第二段。" % number)
@@ -233,6 +270,172 @@ class ReviewFlowHttpTests(unittest.TestCase):
                      Config(data_dir=Path(self.tmp.name)), ROOT).process(job)
         return self.store.chapter(self.novel["id"], number)
 
+
+    def test_formal_export_and_manual_confirmation_need_current_approval(self):
+        chapter = self._generate()
+        base = "/api/chapters/" + chapter["id"]
+        data = {"novelId": self.novel["id"], "chapterNumber": 1, "format": "txt"}
+        self.assertEqual(self._status_code("POST", base + "/export", data), 409)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM export_jobs").fetchone()[0], 0)
+        self._post(base + "/approve")
+        receipt = self._post(base + "/export", data)
+        Path(receipt["path"]).unlink()
+        publication = {**data, "operator": "fixture", "platform": "offline"}
+        self.assertEqual(self._status_code("POST", base + "/publish", publication), 409)
+        self.assertEqual(self.store.get_novel(self.novel["id"])["current_chapter"], 0)
+        self._post(base + "/export", data)
+        self.store.update_bible(self.novel["id"], {"mainline": "变更"})
+        self.assertEqual(self._status_code("POST", base + "/publish", publication), 409)
+        self.assertEqual(self._status_code("POST", base + "/approve"), 409)
+        self.assertEqual(self._status_code("POST", base + "/export", data), 409)
+        self.assertTrue(self._post(base + "/review")["passed"])
+        self.assertEqual(self.store.chapter_by_id(chapter["id"])["status"], "WAITING_APPROVAL")
+        self._post(base + "/approve")
+        self._post(base + "/export", data)
+        result = self._post(base + "/publish", publication)
+        self.assertEqual(result["status"], "PUBLISHED_MANUALLY")
+        self.assertTrue(result["publish_record"].get("exportId"))
+        self.assertTrue(result["publish_record"].get("draftId"))
+
+    def test_stale_rewrite_and_rollback_never_mutate_or_log_success(self):
+        chapter = self._generate()
+        base = "/api/chapters/" + chapter["id"]
+        self._patch(base, {"content": "我的第二稿。\n\n新段落。"})
+        self._post(base + "/review")
+        for action in ("rollback", "rewrite", "approve"):
+            status = self._status_code("POST", base + "/" + action,
+                                       {"version": 1, "expectedUpdatedAt": chapter["updated_at"]})
+            self.assertEqual(status, 409, action)
+        self.assertIn("第二稿", self.store.chapter_by_id(chapter["id"])["content"])
+        self.assertFalse(any(item["action"] == "chapter_rollback" for item in self.store.audit_trail()))
+
+    def test_edits_keep_generation_target_for_rereview(self):
+        job, _ = self.store.create_job(self.novel["id"], 1, config={"targetWords": 1200})
+        NovelService(self.store, FakeClient(chapter_raw()), Config(data_dir=Path(self.tmp.name)), ROOT).process(job)
+        ch = self.store.chapter(self.novel["id"], 1)
+        base = "/api/chapters/" + ch["id"]
+        self._patch(base, {"title": "人工改名"})
+        review_result = self._post(base + "/review")
+        self.assertEqual(review_result["targetWords"], 1200)
+        self.assertFalse(review_result["passed"])
+
+    def test_approved_export_cannot_be_rewritten_in_place(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        self._post(base + "/approve")
+        self._post(base + "/export", {"novelId": self.novel["id"], "chapterNumber": 1})
+        self.assertEqual(self._status_code("POST", base + "/rewrite"), 409)
+        self.assertEqual(self.store.chapter_by_id(ch["id"])["status"], "EXPORTED")
+
+    def test_cancelling_rewrite_preserves_a_reviewable_old_draft(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        self._post(base + "/approve")
+        job = self._post(base + "/rewrite")["job"]
+        self._post("/api/jobs/" + job["id"] + "/cancel")
+        self.assertEqual(self.store.chapter_by_id(ch["id"])["status"], "DRAFT_READY")
+        self.assertEqual(self.store.chapter_by_id(ch["id"])["content"], ch["content"])
+        self._post(base + "/export", {"novelId": self.novel["id"], "chapterNumber": 1})
+
+    def test_approval_does_not_reopen_publication_or_export(self):
+        chapter = self._generate()
+        path = "/api/chapters/" + chapter["id"]
+        self._publish(chapter)
+        self.assertEqual(self._status_code("POST", path + "/approve"), 409)
+        self.assertEqual(self.store.chapter_by_id(chapter["id"])["status"], "PUBLISHED_MANUALLY")
+
+    def test_route_identity_cannot_be_changed_by_body(self):
+        first = self._generate()
+        second = self._generate(2, "另一个章节。\n\n另一个段落。")
+        base = "/api/chapters/" + first["id"]
+        data = {"novelId": self.novel["id"], "chapterNumber": 2, "format": "txt"}
+        self.assertEqual(self._status_code("POST", base + "/export", data), 409)
+        self.assertEqual(self.store.chapter_by_id(second["id"])["status"], "WAITING_APPROVAL")
+        self._post("/api/chapters/" + second["id"] + "/approve")
+        self._post("/api/chapters/" + second["id"] + "/export", data)
+        self.assertEqual(self._status_code("POST", base + "/publish",
+                         {**data, "operator": "tester", "platform": "fixture"}), 409)
+        self.assertEqual(self.store.chapter_by_id(second["id"])["status"], "EXPORTED")
+
+    def test_export_follows_draft_and_rebuilds_missing_or_damaged_file(self):
+        chapter = self._generate()
+        base = "/api/chapters/" + chapter["id"]
+        data = {"novelId": self.novel["id"], "chapterNumber": 1, "format": "txt"}
+        self._post(base + "/approve")
+        initial = self._post(base + "/export", data)
+        first = Path(initial["path"])
+        original = first.read_bytes()
+        self.assertTrue(self._post(base + "/export", data)["idempotent"])
+        first.unlink()
+        self.assertFalse(self._post(base + "/export", data)["idempotent"])
+        self.assertEqual(first.read_bytes(), original)
+        first.write_text("synthetic damage", encoding="utf8")
+        self.assertFalse(self._post(base + "/export", data)["idempotent"])
+        self.assertEqual(first.read_bytes(), original)
+        self._patch(base, {"content": "第二稿内容。\n\n不同的结尾。"})
+        self.assertTrue(self._post(base + "/review")["passed"])
+        self._post(base + "/approve")
+        latest = self._post(base + "/export", data)
+        self.assertFalse(latest["idempotent"])
+        second = Path(latest["path"])
+        self.assertNotEqual(second, first)
+        self.assertIn("第二稿内容", second.read_text("utf8"))
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(self.store.chapter_by_id(chapter["id"])["status"], "EXPORTED")
+        with urllib.request.urlopen(self.base + latest["downloadUrl"], timeout=5) as reply:
+            self.assertIn("attachment", reply.headers["Content-Disposition"])
+            self.assertEqual(reply.read(), second.read_bytes())
+        self.assertEqual(self._status_code("GET", "/api/exports/absent/download"), 404)
+
+    def test_late_review_and_story_bible_edits_are_rejected(self):
+        chapter = self._generate()
+        cid = chapter["id"]
+        self.store.update_draft(cid, {"content": "新编辑内容。\n\n第二节。"})
+        with self.assertRaisesRegex(ValueError, "chapter_changed_since_load"):
+            self.store.record_review(cid, chapter["review"], expected_updated_at=chapter["updated_at"])
+        self.assertEqual(self.store.chapter_by_id(cid)["review"], {})
+        path = "/api/novels/" + self.novel["id"] + "/story-bible"
+        base = self.novel["story_bible_version"]
+        self._patch(path, {"storyBible": {"mainline": "新版"}, "expectedBibleVersion": base})
+        self.assertEqual(self._status_code("PATCH", path, {
+            "storyBible": {"mainline": "过期内容"}, "expectedBibleVersion": base
+        }), 409)
+        self.assertEqual(self.store.get_novel(self.novel["id"])["story_bible"]["mainline"], "新版")
+
+    def test_concurrent_edit_during_export_does_not_promote_new_text(self):
+        chapter = self._generate()
+        cid = chapter["id"]
+        original = srv.export_chapter
+
+        def edit_during_io(*args):
+            path = original(*args)
+            self.store.update_draft(cid, {"content": "生成文件时再次编辑。\n\n第二段。"})
+            return path
+
+        self._post("/api/chapters/" + cid + "/approve")
+        srv.export_chapter = edit_during_io
+        try:
+            status = self._status_code("POST", "/api/chapters/" + cid + "/export",
+                                       {"novelId": self.novel["id"], "chapterNumber": 1})
+        finally:
+            srv.export_chapter = original
+        self.assertEqual(status, 409)
+        self.assertEqual(self.store.chapter_by_id(cid)["status"], "REVIEWING")
+        jobs = self.store.db.execute(
+            "SELECT status FROM export_jobs WHERE chapter_id=?", (cid,)
+        ).fetchall()
+        self.assertEqual([row[0] for row in jobs], ["FAILED"])
+
+    def test_duplicate_request_never_overwrites_a_pending_run_configuration(self):
+        path = "/api/novels/" + self.novel["id"] + "/chapters/generate"
+        one = {"chapterNumber": 1, "config": {"targetWords": 2222, "autoExportTxt": False}}
+        result = self._post(path, one)
+        self.assertEqual(self._post(path, one)["id"], result["id"])
+        self.assertEqual(self._status_code("POST", path, {
+            "chapterNumber": 1, "config": {"targetWords": 3333}
+        }), 409)
+        self.assertEqual(json.loads(self.store.get_job(result["id"])["config"]), one["config"])
+
     def test_server_side_chapter_search_and_recent_limit(self):
         titles = ["开端", "试炼", "觉醒", "试炼再现", "终局"]
         for index, title in enumerate(titles, start=1):
@@ -291,12 +494,14 @@ class ReviewFlowHttpTests(unittest.TestCase):
     def test_rereview_of_an_exported_chapter_keeps_it_exported(self):
         chapter = self._generate()
         cid = chapter["id"]
+        self._post("/api/chapters/" + cid + "/approve")
         self._post("/api/chapters/" + cid + "/export",
                    {"novelId": self.novel["id"], "chapterNumber": 1, "format": "txt"})
         self._post("/api/chapters/" + cid + "/review")
         self.assertEqual(self.store.chapter_by_id(cid)["status"], "EXPORTED")
 
     def _publish(self, chapter):
+        self._post("/api/chapters/" + chapter["id"] + "/approve")
         self._post("/api/chapters/" + chapter["id"] + "/export",
                    {"novelId": self.novel["id"], "chapterNumber": chapter["number"],
                     "format": "txt"})
@@ -365,6 +570,7 @@ class ReviewFlowHttpTests(unittest.TestCase):
             raise OSError("simulated disk failure")
 
         original = srv.export_chapter
+        self._post("/api/chapters/" + chapter["id"] + "/approve")
         srv.export_chapter = boom
         try:
             code = self._status_code(

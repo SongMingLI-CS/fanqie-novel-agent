@@ -7,6 +7,7 @@ pipeline checkpoints the accumulated memory via :class:`CheckpointRepository`,
 so an interrupted run resumes from the first unfinished stage instead of
 starting over.
 """
+import hashlib
 import json
 import logging
 
@@ -21,9 +22,10 @@ logger = logging.getLogger(__name__)
 class StageAbort(Exception):
     """A stage failed after retrying; ``retry`` reports whether the job will retry."""
 
-    def __init__(self, retry):
-        super().__init__("stage aborted")
+    def __init__(self, retry, error):
+        super().__init__(error)
         self.retry = retry
+        self.error = error
 
 
 class Stage:
@@ -39,7 +41,10 @@ class Stage:
         return {}
 
     def user_prompt(self, ctx):
-        return self.service.prompts.render(self.prompt_name, self.build_mapping(ctx))
+        prompt = self.service.prompts.render(self.prompt_name, self.build_mapping(ctx))
+        if ctx.target_words:
+            prompt += f"\n本章正文目标字数为 {ctx.target_words} 字，按该目标组织篇幅。"
+        return prompt
 
     def validate(self, value, ctx):  # pragma: no cover - abstract
         raise NotImplementedError
@@ -107,27 +112,44 @@ class AgentPipeline:
     def __init__(self, service):
         self.service = service
 
+    def _fingerprint(self, ctx, stages, auto_export):
+        material = {
+            "schema": 2, "novel": ctx.novel["id"], "number": ctx.chapter_number,
+            "bible_version": ctx.novel["story_bible_version"], "bible": ctx.bible,
+            "recent": [(c["id"], c["summary"], c["updated_at"]) for c in ctx.recent],
+            "target": ctx.target_words, "stages": stages, "auto_export": auto_export,
+            "model": self.service.config.model, "prompt_version": self.service.prompts.version,
+            "templates": self.service.prompts.input_templates(stages), "skill": ctx.skill,
+        }
+        return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
     def _make(self, name):
         return _STAGE_FACTORIES[name](self.service)
 
     def run(self, job, stages, target_words, auto_export, novel, recent, bible, skill):
-        repo = CheckpointRepository(self.service.store)
+        repo = CheckpointRepository(self.service.store, job)
         ctx = AgentContext(
             novel, recent, bible, skill, job["chapter_number"], target_words
         )
 
+        fingerprint = self._fingerprint(ctx, stages, auto_export)
         run = repo.find_run(job["id"])
         if run is not None and run["status"] == RunStatus.SUCCEEDED:
-            return True  # already finished in a prior attempt
+            if self.service.store.get_job(job["id"])["status"] == "SUCCEEDED":
+                return True
+            # Generation can complete while review rejects the draft. A manual
+            # retry reuses the job id and must generate a new draft.
+            run = None
 
         # New run, changed stage plan, or resume disabled -> start clean.
         resume_ok = (
             run is not None
             and run["stages"] == list(stages)
+            and repo.compatible(run["id"], fingerprint)
             and self.service.config.auto_resume
         )
         if run is None or not resume_ok:
-            run = repo.create_run(job, stages, target_words, auto_export)
+            run = repo.create_run(job, stages, target_words, auto_export, fingerprint)
             start = stages[0] if stages else None
         else:
             memory = repo.latest_memory(run["id"])
@@ -147,12 +169,20 @@ class AgentPipeline:
                         stage_obj.user_prompt(ctx),
                         stage_obj.validate,
                         ctx,
+                        stage=stage,
                     )
                 except StageAbort as abort:
-                    repo.mark_stage_failed(run["id"], stage, "stage aborted")
-                    if not abort.retry:
-                        repo.mark_run_failed(run["id"], "stage failed terminally")
+                    repo.mark_stage_failed(run["id"], stage, abort.error)
+                    repo.mark_run_failed(run["id"], abort.error, retry=abort.retry)
                     return False
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    repo.mark_stage_failed(run["id"], stage, error)
+                    repo.mark_run_failed(
+                        run["id"], error,
+                        retry=job["attempts"] < self.service.config.max_job_attempts,
+                    )
+                    raise  # worker owns the job retry/backoff policy
                 ctx.set_result(stage, output)
                 repo.mark_stage_done(run["id"], stage, output, ctx.memory_json(), raw)
                 last_raw, last_usage = raw, usage
@@ -170,9 +200,10 @@ class AgentPipeline:
             return False
 
         if last_usage is None:
-            # Crash between last stage and finalize: synthesize a usage record.
+            # Finalize a recorded response without charging it twice.
             last_raw = repo.stage_raw(run["id"], final_stage)
             last_usage = {
+                "_recorded": True,
                 "model": self.service.config.model,
                 "prompt_version": self.service.prompts.version,
                 "request_status": "succeeded",
@@ -197,22 +228,26 @@ class AgentPipeline:
         is still generating.
         """
         service = self.service
-        repo = CheckpointRepository(service.store)
+        repo = CheckpointRepository(service.store, job)
         emit = service._emit
         nid, number = job["novel_id"], job["chapter_number"]
         ctx = AgentContext(novel, recent, bible, skill, number, target_words)
 
+        fingerprint = self._fingerprint(ctx, stages, auto_export)
         run = repo.find_run(job["id"])
         if run is not None and run["status"] == RunStatus.SUCCEEDED:
-            return True
+            if service.store.get_job(job["id"])["status"] == "SUCCEEDED":
+                return True
+            run = None
 
         resume_ok = (
             run is not None
             and run["stages"] == list(stages)
+            and repo.compatible(run["id"], fingerprint)
             and service.config.auto_resume
         )
         if run is None or not resume_ok:
-            run = repo.create_run(job, stages, target_words, auto_export)
+            run = repo.create_run(job, stages, target_words, auto_export, fingerprint)
             start = stages[0] if stages else None
             emit(nid, run["id"], "agent.run", {"chapter": number, "status": "RUNNING"})
         else:
@@ -238,14 +273,27 @@ class AgentPipeline:
                         stage=stage,
                     )
                 except StageAbort as abort:
-                    repo.mark_stage_failed(run["id"], stage, "stage aborted")
+                    repo.mark_stage_failed(run["id"], stage, abort.error)
                     emit(nid, run["id"], "agent.stage",
-                         {"chapter": number, "stage": stage, "state": "failed"})
-                    if not abort.retry:
-                        repo.mark_run_failed(run["id"], "stage failed terminally")
-                        emit(nid, run["id"], "agent.run",
-                             {"chapter": number, "status": "FAILED"})
+                         {"chapter": number, "stage": stage, "state": "failed", "error": abort.error})
+                    repo.mark_run_failed(run["id"], abort.error, retry=abort.retry)
+                    emit(nid, run["id"], "agent.run", {
+                        "chapter": number, "status": "PENDING" if abort.retry else "FAILED",
+                        "error": abort.error,
+                    })
                     return False
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    retry = job["attempts"] < service.config.max_job_attempts
+                    repo.mark_stage_failed(run["id"], stage, error)
+                    repo.mark_run_failed(run["id"], error, retry=retry)
+                    emit(nid, run["id"], "agent.stage", {
+                        "chapter": number, "stage": stage, "state": "failed", "error": error,
+                    })
+                    emit(nid, run["id"], "agent.run", {
+                        "chapter": number, "status": "PENDING" if retry else "FAILED", "error": error,
+                    })
+                    raise  # worker records the crashed job and schedules retry
                 ctx.set_result(stage, output)
                 repo.mark_stage_done(run["id"], stage, output, ctx.memory_json(), raw)
                 emit(nid, run["id"], "agent.stage",
@@ -269,6 +317,7 @@ class AgentPipeline:
         if last_usage is None:
             last_raw = repo.stage_raw(run["id"], final_stage)
             last_usage = {
+                "_recorded": True,
                 "model": service.config.model,
                 "prompt_version": service.prompts.version,
                 "request_status": "succeeded",

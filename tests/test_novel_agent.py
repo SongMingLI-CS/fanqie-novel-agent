@@ -36,31 +36,62 @@ class NovelTests(unittest.TestCase):
     def test_duplicate_chapter_job(self):
         a,created=self.store.create_job(self.novel['id'],1); b,created2=self.store.create_job(self.novel['id'],1); self.assertTrue(created); self.assertFalse(created2); self.assertEqual(a['id'],b['id'])
     def test_failed_job_can_resume(self):
-        a,_=self.store.create_job(self.novel['id'],1); self.store.db.execute("UPDATE jobs SET status='FAILED' WHERE id=?",(a['id'],)); self.store.db.commit(); b,created=self.store.create_job(self.novel['id'],1); self.assertTrue(created); self.assertEqual(a['id'],b['id']); self.assertEqual(b['status'],'PENDING')
+        a,_=self.store.create_job(self.novel['id'],1)
+        self.store.db.execute(
+            "UPDATE jobs SET status='FAILED',attempts=3,locked_until='expired',next_attempt_at='expired' WHERE id=?",
+            (a['id'],),
+        )
+        self.store.db.commit()
+        b,created=self.store.create_job(self.novel['id'],1)
+        self.assertTrue(created)
+        self.assertEqual(a['id'],b['id'])
+        self.assertEqual(b['status'],'PENDING')
+        self.assertEqual(b['attempts'],0)
+        self.assertIsNone(b['locked_until'])
+        self.assertIsNone(b['next_attempt_at'])
+
+    def test_empty_json_issue_list_is_not_reported_as_job_error(self):
+        job,_=self.store.create_job(self.novel['id'],1)
+        self.store.db.execute("UPDATE jobs SET error='[]' WHERE id=?",(job['id'],))
+        self.store.db.commit()
+        self.assertEqual(self.store.get_job(job['id'])['error'],'')
+        self.assertEqual(self.store.jobs(self.novel['id'])[0]['error'],'')
     def test_job_failure_retries_then_dead_letters(self):
-        job,_=self.store.create_job(self.novel['id'],1); self.store.db.execute("UPDATE jobs SET attempts=1,status='RUNNING' WHERE id=?",(job['id'],)); self.store.db.commit(); self.assertTrue(self.store.fail_job(job,'temporary',3)); delayed=self.store.get_job(job['id']); self.assertEqual(delayed['status'],'PENDING'); self.assertTrue(delayed['next_attempt_at']); self.assertIsNone(self.store.claim_job()); self.store.db.execute("UPDATE jobs SET next_attempt_at='2000-01-01T00:00:00+00:00' WHERE id=?",(job['id'],)); self.store.db.commit(); self.assertIsNotNone(self.store.claim_job()); job=self.store.get_job(job['id']); self.store.db.execute("UPDATE jobs SET attempts=3,status='RUNNING' WHERE id=?",(job['id'],)); self.store.db.commit(); self.assertFalse(self.store.fail_job(job,'permanent',3)); self.assertEqual(self.store.get_job(job['id'])['status'],'FAILED')
+        self.store.create_job(self.novel['id'], 1)
+        job = self.store.claim_job()
+        self.assertTrue(self.store.fail_job(job, 'temporary', 2))
+        delayed = self.store.get_job(job['id'])
+        self.assertEqual(delayed['status'], 'PENDING')
+        self.assertTrue(delayed['next_attempt_at'])
+        self.assertIsNone(self.store.claim_job())
+        self.store.db.execute("UPDATE jobs SET next_attempt_at=NULL WHERE id=?", (job['id'],))
+        job = self.store.claim_job()
+        self.assertFalse(self.store.fail_job(job, 'permanent', 2))
+        self.assertEqual(self.store.get_job(job['id'])['status'], 'FAILED')
+
     def test_paused_novel_rejects_new_job(self):
         self.store.set_paused(self.novel['id'],True)
         with self.assertRaises(ValueError): self.store.create_job(self.novel['id'],1)
     def test_cancel_job_cancels_chapter_atomically(self):
         job,_=self.store.create_job(self.novel['id'],1); self.assertTrue(self.store.cancel_job(job['id'])); self.assertEqual(self.store.get_job(job['id'])['status'],'CANCELLED'); self.assertEqual(self.store.chapter(self.novel['id'],1)['status'],'CANCELLED'); self.assertFalse(self.store.cancel_job(job['id']))
-    def test_rewrite_latest_draft_clears_history_and_requeues(self):
+    def test_rewrite_latest_draft_keeps_history_and_requeues(self):
         self.store.create_job(self.novel['id'],1); ch=self.store.chapter(self.novel['id'],1); cid=ch['id']; conn=self.store.db
         conn.execute("INSERT INTO chapter_drafts VALUES (?,?,?,?,?,?,?)",('draft1',cid,1,json.dumps({'title':'旧'}),'','{}','2026-01-01T00:00:00+00:00'))
         conn.execute("UPDATE chapters SET status='WAITING_APPROVAL',title='旧标题',content='旧正文',review=? WHERE id=?",(json.dumps({'passed':True}),cid))
         conn.execute("UPDATE jobs SET status='SUCCEEDED' WHERE novel_id=? AND chapter_number=1",(self.novel['id'],)); conn.commit()
         job=self.store.rewrite_chapter(cid)
         self.assertEqual(job['status'],'PENDING'); self.assertEqual(job['chapter_number'],1); self.assertEqual(self.store.get_job(job['id'])['idempotency_key'],f"{self.novel['id']}:1:generate")
-        fresh=self.store.chapter(self.novel['id'],1); self.assertEqual(fresh['id'],cid); self.assertEqual(fresh['status'],'PENDING'); self.assertEqual(fresh['title'],''); self.assertEqual(fresh['content'],''); self.assertEqual(fresh['review'],{})
-        self.assertEqual(conn.execute('SELECT COUNT(*) FROM chapter_drafts WHERE chapter_id=?',(cid,)).fetchone()[0],0)
-        self.assertEqual(conn.execute('SELECT COUNT(*) FROM jobs WHERE novel_id=?',(self.novel['id'],)).fetchone()[0],1)
+        fresh=self.store.chapter(self.novel['id'],1); self.assertEqual(fresh['id'],cid); self.assertEqual(fresh['status'],'PENDING'); self.assertEqual(fresh['title'],'旧标题'); self.assertEqual(fresh['content'],'旧正文'); self.assertTrue(fresh['review']['passed'])
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM chapter_drafts WHERE chapter_id=?',(cid,)).fetchone()[0],1)
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM jobs WHERE novel_id=?',(self.novel['id'],)).fetchone()[0],2)
     def test_rewrite_requires_latest_unpublished_chapter(self):
         self.store.create_job(self.novel['id'],1); self.store.create_job(self.novel['id'],2)
         self.store.db.execute("UPDATE chapters SET status='WAITING_APPROVAL',content='x' WHERE novel_id=? AND number=1",(self.novel['id'],)); self.store.db.commit()
         first=self.store.chapter(self.novel['id'],1)
         with self.assertRaisesRegex(ValueError,'only_latest_draft_can_be_rewritten'): self.store.rewrite_chapter(first['id'])
     def test_rewrite_rejects_published_chapter(self):
-        self.store.create_job(self.novel['id'],1); ch=self.store.chapter(self.novel['id'],1); self.store.db.execute("UPDATE chapters SET status='EXPORTED' WHERE id=?",(ch['id'],)); self.store.db.commit(); self.store.manual_publish(self.novel['id'],1,{'platform':'Fanqie','operator':'u'})
+        self._export_draft()
+        self.store.manual_publish(self.novel["id"], 1, {"platform": "manual", "operator": "test"})
         ch=self.store.chapter(self.novel['id'],1); self.assertEqual(ch['status'],'PUBLISHED_MANUALLY')
         with self.assertRaisesRegex(ValueError,'chapter_already_published'): self.store.rewrite_chapter(ch['id'])
     def test_rewrite_rejects_active_generation(self):
@@ -87,12 +118,41 @@ class NovelTests(unittest.TestCase):
         name=export_filename({'number':7,'title':'开端/转折:*?'},{'title':'测试<小说>','volume':'卷一：启程'},'txt')
         self.assertEqual(name,'测试_小说_卷一_启程_第0007章_开端_转折.txt')
         self.assertNotIn('/',name); self.assertNotIn('..',name)
+    def _export_draft(self, proposed=None):
+        nid = self.novel["id"]
+        job, _ = self.store.create_job(nid, 1)
+        service = NovelService(self.store, FakeClient(chapter_json()),
+                               Config(data_dir=Path(self.tmp.name)), Path(__file__).parents[1])
+        self.assertTrue(service.process(job))
+        ch = self.store.chapter(nid, 1)
+        if proposed:
+            self.store.db.execute("UPDATE chapters SET proposed_state=? WHERE id=?",
+                                  (json.dumps(proposed), ch["id"]))
+        approved = self.store.approve_chapter(ch["id"])
+        export, _ = self.store.create_export_job(approved, "txt")
+        path = export_chapter(approved, self.novel, "txt", Path(self.tmp.name) / export["id"])
+        self.store.complete_export_job(export, path)
+
     def test_manual_publish(self):
-        self.store.create_job(self.novel['id'],1)
-        with self.assertRaises(ValueError): self.store.manual_publish(self.novel['id'],1,{'platform':'Fanqie','operator':'u'})
-        self.store.db.execute("UPDATE chapters SET status='EXPORTED' WHERE novel_id=?",(self.novel['id'],)); self.store.db.commit(); self.store.manual_publish(self.novel['id'],1,{'platform':'Fanqie','operator':'u'}); self.assertEqual(self.store.chapter(self.novel['id'],1)['status'],'PUBLISHED_MANUALLY'); self.assertEqual(self.store.get_novel(self.novel['id'])['current_chapter'],1)
+        nid = self.novel["id"]
+        body = {"platform": "manual", "operator": "test"}
+        with self.assertRaises(ValueError):
+            self.store.manual_publish(nid, 1, body)
+        self._export_draft()
+        self.store.manual_publish(nid, 1, body)
+        self.assertEqual(self.store.chapter(nid, 1)["status"], "PUBLISHED_MANUALLY")
+        self.assertEqual(self.store.get_novel(nid)["current_chapter"], 1)
+
     def test_manual_publish_applies_proposed_story_state(self):
-        self.store.create_job(self.novel['id'],1); ch=self.store.chapter(self.novel['id'],1); self.store.db.execute("UPDATE chapters SET status='EXPORTED',proposed_state=? WHERE id=?",(json.dumps({'events':[{'key':'new-event'}],'foreshadowingResolved':['f1']}),ch['id'])); self.store.db.commit(); self.store.manual_publish(self.novel['id'],1,{'platform':'manual','operator':'u'}); novel=self.store.get_novel(self.novel['id']); self.assertEqual(novel['story_bible_version'],2); self.assertEqual(novel['story_bible']['currentChapter'],1); self.assertEqual(novel['story_bible']['foreshadowing'][0]['status'],'RESOLVED')
+        nid = self.novel["id"]
+        self._export_draft({"events": [{"key": "new-event"}], "foreshadowingResolved": ["f1"]})
+        self.store.manual_publish(nid, 1, {"platform": "manual", "operator": "test"})
+        novel = self.store.get_novel(nid)
+        self.assertEqual(novel["story_bible_version"], 2)
+        self.assertEqual(novel["story_bible"]["currentChapter"], 1)
+        self.assertEqual(novel["story_bible"]["foreshadowing"][0]["status"], "RESOLVED")
+        self.assertIn({"key": "new-event"}, novel["story_bible"]["timeline"])
+
     def test_review_without_pass_cannot_export(self):
         result=review({'title':'x','chapterGoal':'g','content':'正文'},self.novel['story_bible'],[],target_words=1000); self.assertFalse(result['passed']); self.assertFalse(result['blockingIssues'])
     def test_review_blocks_world_timeline_and_foreshadow_conflicts(self):
@@ -108,7 +168,7 @@ class NovelTests(unittest.TestCase):
     def test_generation_structured_response(self):
         raw=json.dumps({'chapterNumber':1,'title':'开端','chapterGoal':'找到线索','summary':'林默发现线索','beats':[{'goal':'调查'}],'content':'第一段。\n\n第二段。','charactersUsed':[],'eventsIntroduced':[],'foreshadowingAdded':[],'foreshadowingResolved':[],'stateChanges':[],'nextChapterHook':'门开了','warnings':[]})
         job,_=self.store.create_job(self.novel['id'],1); service=NovelService(self.store,FakeClient(raw),Config(data_dir=Path(self.tmp.name)),Path(__file__).parents[1]); self.assertTrue(service.process(job)); chapter=self.store.chapter(self.novel['id'],1); self.assertEqual(chapter['status'],'WAITING_APPROVAL'); self.assertEqual(chapter['summary'],'林默发现线索'); self.assertEqual(chapter['beats'][0]['goal'],'调查'); self.assertEqual(self.store.get_novel(self.novel['id'])['current_chapter'],0)
-        exported=Path(self.tmp.name)/'exports'/'测试小说_第0001章_开端.txt'; self.assertTrue(exported.exists()); self.assertIn('第一段。',exported.read_text(encoding="utf-8")); self.assertNotIn('blockingIssues',exported.read_text(encoding="utf-8")); self.assertIsNone(self.store.export_job(chapter,'txt'))
+        exported=Path(self.tmp.name)/'previews'/job['id']/'测试小说_第0001章_开端.txt'; self.assertTrue(exported.exists()); self.assertIn('第一段。',exported.read_text(encoding="utf-8")); self.assertNotIn('blockingIssues',exported.read_text(encoding="utf-8")); self.assertIsNone(self.store.export_job(chapter,'txt'))
     def test_invalid_model_response_fails(self):
         job,_=self.store.create_job(self.novel['id'],1); service=NovelService(self.store,FakeClient('not json'),Config(data_dir=Path(self.tmp.name)),Path(__file__).parents[1]); self.assertFalse(service.process(job)); self.assertEqual(self.store.chapter(self.novel['id'],1)['status'],'FAILED'); self.assertEqual(self.store.usage(self.novel['id'])[0]['request_status'],'failed'); self.assertFalse((Path(self.tmp.name)/'exports').exists())
 

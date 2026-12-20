@@ -58,6 +58,21 @@ class AsyncClientTests(unittest.TestCase):
     def _run(self, coro):
         return asyncio.run(coro)
 
+    def test_base_path_and_unknown_usage_without_provider_counters(self):
+        for suffix in ("/vendor/v1", "/vendor/v1/"):
+            calls = []
+
+            def handler(request):
+                calls.append(request.url.path)
+                return httpx.Response(200, content=sse_body(["ok"], with_usage=False))
+
+            client = self._client(handler)
+            client.config.base_url = "https://example.invalid" + suffix
+            message, usage = self._run(client.complete("s", "u"))
+            self.assertEqual(message, "ok")
+            self.assertEqual(calls, ["/vendor/v1/chat/completions"])
+            self.assertIs(usage["usage_known"], False)
+
     def test_complete_accumulates_message_and_usage(self):
         calls = []
 

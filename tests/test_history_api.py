@@ -87,6 +87,17 @@ class StoreHistoryTests(unittest.TestCase):
         self.assertEqual(updated["review"], {})
         self.assertEqual(len(self.store.draft_history(ch["id"])), 3)
 
+    def test_stale_chapter_edit_is_rejected_without_overwriting_newer_content(self):
+        chapter = self._generate(content="初始正文")
+        expected_updated_at = chapter["updated_at"]
+
+        self.store.update_draft(chapter["id"], {"content": "较新的正文"}, expected_updated_at=expected_updated_at)
+
+        with self.assertRaisesRegex(ValueError, "chapter_changed_since_load"):
+            self.store.update_draft(chapter["id"], {"content": "过期正文"}, expected_updated_at=expected_updated_at)
+
+        self.assertEqual(self.store.chapter(chapter["novel_id"], 1)["content"], "较新的正文")
+
 class HttpHistoryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -126,6 +137,16 @@ class HttpHistoryTests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _patch(self, path, data):
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(data).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PATCH",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def test_history_and_rollback_endpoints(self):
         job, _ = self.store.create_job(self.novel["id"], 1)
         NovelService(self.store, FakeClient(chapter_raw("V1 正文")),
@@ -150,6 +171,23 @@ class HttpHistoryTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._post(f"/api/chapters/{ch['id']}/rollback", {"version": 1})
         self.assertEqual(ctx.exception.code, 409)
+
+    def test_stale_chapter_patch_returns_conflict_and_preserves_newer_content(self):
+        job, _ = self.store.create_job(self.novel["id"], 1)
+        NovelService(self.store, FakeClient(chapter_raw("V1 正文")),
+                     Config(data_dir=Path(self.tmp.name)), ROOT).process(job)
+        chapter = self.store.chapter(self.novel["id"], 1)
+        expected = chapter["updated_at"]
+        path = f"/api/chapters/{chapter['id']}"
+
+        self._patch(path, {"content": "V2 正文", "expectedUpdatedAt": expected})
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._patch(path, {"content": "过期正文", "expectedUpdatedAt": expected})
+        self.assertEqual(ctx.exception.code, 409)
+        body = json.loads(ctx.exception.read().decode("utf-8"))
+        self.assertEqual(body["message"], "chapter_changed_since_load")
+        self.assertEqual(self.store.chapter(self.novel["id"], 1)["content"], "V2 正文")
 
     def test_chapter_timeline_endpoint_replays_events_for_one_chapter(self):
         repo = EventRepository(self.store)

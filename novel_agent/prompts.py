@@ -44,6 +44,10 @@ class PromptManager:
             self._cache[name] = path.read_text(encoding="utf-8")
         return self._cache[name]
 
+    def input_templates(self, stages):
+        """Render and fingerprint the same template snapshot."""
+        return {key: self._load(key) for key in ["system", "repair", *stages]}
+
     def required_variables(self, name):
         """Return the sorted placeholder names a template expects."""
         return sorted({m for m in _PLACEHOLDER.findall(self._load(name))})

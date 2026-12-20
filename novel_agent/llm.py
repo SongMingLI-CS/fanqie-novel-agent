@@ -30,7 +30,7 @@ from tenacity import (
     stop_after_attempt,
 )
 
-from .deepseek import DeepSeekError
+from .deepseek import DeepSeekError, completion_url, token_usage
 from .prompts import VERSION as PROMPT_VERSION
 
 logger = logging.getLogger(__name__)
@@ -142,7 +142,7 @@ class AsyncLLMClient:
     # -- low level -----------------------------------------------------------
 
     async def _attempt_open(self, payload, headers):
-        url = str(httpx.URL(self.config.base_url).join("chat/completions"))
+        url = completion_url(self.config.base_url)
         try:
             resp = await self._client.send(
                 self._client.build_request("POST", url, json=payload, headers=headers),
@@ -231,8 +231,7 @@ class AsyncLLMClient:
             "usage": {
                 "model": self.config.model,
                 "prompt_version": PROMPT_VERSION,
-                "input_tokens": usage.get("prompt_tokens", 0),
-                "output_tokens": usage.get("completion_tokens", 0),
+                **token_usage(usage),
                 "duration_ms": elapsed_ms,
                 "request_status": "succeeded",
             },

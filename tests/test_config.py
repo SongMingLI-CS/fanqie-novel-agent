@@ -31,7 +31,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.log_format, "text")
         self.assertEqual(cfg.max_job_attempts, 3)
         self.assertEqual(cfg.max_retries, 2)
-        self.assertEqual(cfg.data_dir, Path("./data"))
+        self.assertEqual(cfg.data_dir, Path(__file__).resolve().parents[1] / "data")
         self.assertFalse(cfg.worker_once)
 
     def test_host_and_port_parse_from_env(self):
@@ -40,6 +40,10 @@ class ConfigTests(unittest.TestCase):
         cfg = Config()
         self.assertEqual(cfg.host, "0.0.0.0")
         self.assertEqual(cfg.port, 9000)
+
+    def test_data_dir_can_be_configured_for_another_persistent_volume(self):
+        os.environ["NOVEL_DATA_DIR"] = "F:/NovelData"
+        self.assertEqual(Config().data_dir, Path("F:/NovelData"))
 
     def test_port_zero_is_ephemeral(self):
         os.environ["NOVEL_PORT"] = "0"
@@ -94,6 +98,33 @@ class ConfigTests(unittest.TestCase):
         text = repr(Config())
         self.assertIn("auth=on", text)
         self.assertNotIn("secret-token", text)
+
+
+class ServerBindTests(unittest.TestCase):
+    def test_default_loopback_or_explicit_auth(self):
+        from novel_agent.server import _check_bind
+
+        for addr in ("127.0.0.1", "localhost", "127.0.0.2", "::1"):
+            _check_bind(addr, "")
+        for addr in ("0.0.0.0", "::", "example.invalid", "192.0.2.1", ""):
+            with self.assertRaises(ConfigError):
+                _check_bind(addr, "  ")
+            _check_bind(addr, "test-only")
+
+    def test_invalid_bind_precedes_local_state_and_network(self):
+        from novel_agent import server
+
+        with (patch.object(server, "load_env"),
+              patch.object(server, "Config") as config,
+              patch.object(server, "Store") as store,
+              patch.object(server, "NovelHTTPServer") as listener,
+              patch.object(server, "config", None)):
+            config.return_value.host = "0.0.0.0"
+            config.return_value.auth_token = ""
+            with self.assertRaises(ConfigError):
+                server.main()
+            store.assert_not_called()
+            listener.assert_not_called()
 
 
 if __name__ == "__main__":

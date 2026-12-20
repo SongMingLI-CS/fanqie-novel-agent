@@ -14,21 +14,31 @@ Tables (append-only, created via the Store schema):
 """
 import json
 import uuid
+from contextlib import contextmanager
 
 from .models import RunStatus, StageState
 from .store import dumps, now
 
 
 class CheckpointRepository:
-    def __init__(self, store):
+    def __init__(self, store, job=None):
         self.store = store
+        self.job = job
 
     @property
     def db(self):
         return self.store.db
 
-    def tx(self):
-        return self.store.tx()
+    @contextmanager
+    def tx(self, *, finished=False):
+        with self.store.tx():
+            if self.job is not None:
+                self.store.check_claim(self.job, finished=finished)
+            yield
+
+    def compatible(self, run_id, fingerprint):
+        row = self.db.execute("SELECT fingerprint FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()
+        return bool(row and row[0] == fingerprint)
 
     # -- runs ----------------------------------------------------------------
 
@@ -51,10 +61,21 @@ class CheckpointRepository:
         run["auto_export_txt"] = bool(run["auto_export_txt"])
         return run
 
-    def create_run(self, job, stages, target_words, auto_export):
+    def create_run(self, job, stages, target_words, auto_export, fingerprint=""):
         run_id = str(uuid.uuid4())
         ts = now()
         with self.tx():
+            # One current run per job. Explicit restart replaces its stage memory
+            # atomically; a retry with auto_resume=False must not INSERT a second
+            # row with the same UNIQUE job_id.
+            existing = self.db.execute(
+                "SELECT id FROM agent_runs WHERE job_id=?", (job["id"],)
+            ).fetchone()
+            if existing:
+                run_id = existing["id"]
+                self.db.execute("DELETE FROM checkpoints WHERE run_id=?", (run_id,))
+                self.db.execute("DELETE FROM agent_stages WHERE run_id=?", (run_id,))
+                self.db.execute("DELETE FROM agent_runs WHERE id=?", (run_id,))
             self.db.execute(
                 "INSERT INTO agent_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
@@ -64,6 +85,7 @@ class CheckpointRepository:
                     RunStatus.PENDING, "", "", ts, ts,
                 ),
             )
+            self.db.execute("INSERT OR REPLACE INTO run_inputs VALUES (?,?)", (run_id, fingerprint))
         return self.get_run(run_id)
     # -- stages --------------------------------------------------------------
 
@@ -100,11 +122,11 @@ class CheckpointRepository:
             self.db.execute(
                 "INSERT INTO agent_stages VALUES (?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(run_id,stage) DO UPDATE SET "
-                "state=excluded.state,error='',started_at=excluded.started_at",
+                "state=excluded.state,error='',finished_at='',started_at=excluded.started_at",
                 (run_id, stage, StageState.RUNNING, "{}", "", "", ts, ""),
             )
             self.db.execute(
-                "UPDATE agent_runs SET status=?,current_stage=?,updated_at=? WHERE id=?",
+                "UPDATE agent_runs SET status=?,current_stage=?,error='',updated_at=? WHERE id=?",
                 (RunStatus.RUNNING, stage, ts, run_id),
             )
 
@@ -123,26 +145,26 @@ class CheckpointRepository:
 
     def mark_stage_failed(self, run_id, stage, error):
         ts = now()
-        with self.tx():
+        with self.tx(finished=True):
             self.db.execute(
-                "UPDATE agent_stages SET state=?,error=? WHERE run_id=? AND stage=?",
+                "UPDATE agent_stages SET state=?,error=?,finished_at=? WHERE run_id=? AND stage=?",
                 (StageState.FAILED, error, ts, run_id, stage),
             )
 
     # -- run terminal states -------------------------------------------------
 
     def mark_run_succeeded(self, run_id):
-        with self.tx():
+        with self.tx(finished=True):
             self.db.execute(
-                "UPDATE agent_runs SET status=?,current_stage='',updated_at=? WHERE id=?",
+                "UPDATE agent_runs SET status=?,current_stage='',error='',updated_at=? WHERE id=?",
                 (RunStatus.SUCCEEDED, now(), run_id),
             )
 
-    def mark_run_failed(self, run_id, error):
-        with self.tx():
+    def mark_run_failed(self, run_id, error, *, retry=False):
+        with self.tx(finished=True):
             self.db.execute(
                 "UPDATE agent_runs SET status=?,error=?,updated_at=? WHERE id=?",
-                (RunStatus.FAILED, error, now(), run_id),
+                (RunStatus.PENDING if retry else RunStatus.FAILED, error, now(), run_id),
             )
 
     # -- read model for the UI ----------------------------------------------

@@ -1,4 +1,8 @@
+import hashlib
+import ipaddress
+import uuid
 import json
+import shutil
 import logging
 import os
 import signal
@@ -7,13 +11,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import __version__
 from .auth import authorize
 from .checkpoints import CheckpointRepository
-from .config import Config
-from .deepseek import DeepSeekClient
+from .config import Config, ConfigError
+from .deepseek import DeepSeekClient, DeepSeekError
 from .envfile import load_env
 from .events import EventRepository
 from .exporters import EXPORT_FORMATS, export_book, export_chapter
@@ -77,10 +81,20 @@ def _conflict_message(message):
         "chapter_must_be_exported_before_manual_publish",
         "chapter_cannot_be_approved",
         "chapter_not_ready_for_export",
+        "chapter_review_outdated",
+        "chapter_already_exported",
+        "export_missing_or_changed",
         "chapter_already_published",
         "only_latest_draft_can_be_rewritten",
         "chapter_busy",
+        "job_configuration_conflict",
+        "chapter_identity_mismatch",
+        "confirm_previous_chapter_first",
         "chapter_is_terminal",
+        "chapter_changed_since_load",
+        "story_bible_changed_since_load",
+        "foreshadowing_marker_not_found",
+        "foreshadowing_key_already_exists",
     )
 
 
@@ -142,14 +156,20 @@ def resolve_static_dir(config_value):
     Resolution order:
       1. ``NOVEL_STATIC_DIR`` from config (when the package is pip-installed and
          no source tree is available operators point this at a checkout/volume).
-      2. ``<repo>/static`` when running from a source checkout.
-      3. ``novel_agent/static`` (bundled installs).
+      2. ``<repo>/frontend/dist`` when the Vite bundle has been built.
+      3. ``<repo>/static`` for the retained legacy frontend/source checkout.
+      4. ``novel_agent/static`` (bundled installs).
     Falls back to the repo path (which simply 404s if absent).
     """
     if config_value:
         return Path(config_value)
-    for candidate in (ROOT / "static", Path(__file__).resolve().parent / "static"):
-        if candidate.is_dir():
+    candidates = (
+        ROOT / "frontend" / "dist",
+        ROOT / "static",
+        Path(__file__).resolve().parent / "static",
+    )
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / "index.html").is_file():
             return candidate
     return ROOT / "static"
 
@@ -226,6 +246,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorized(self):
         if not authorize(self, config):
+            # A rejected POST/PATCH may already have sent its body. Closing with
+            # unread data can reset the connection on Windows before the client
+            # receives the 401. Drain only a bounded declared body, without
+            # parsing it or invoking any write route, and bound slow clients.
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                size = 0
+            if 0 < size <= MAX_BODY:
+                previous_timeout = self.connection.gettimeout()
+                try:
+                    deadline = time.monotonic() + 2.0
+                    remaining = size
+                    while remaining:
+                        budget = deadline - time.monotonic()
+                        if budget <= 0:
+                            break
+                        self.connection.settimeout(budget)
+                        chunk = self.rfile.read1(min(remaining, 65536))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except OSError:
+                    pass
+                finally:
+                    self.connection.settimeout(previous_timeout)
             self._error(401, "unauthorized", "Authentication required")
             return False
         return True
@@ -259,14 +305,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _health(self, path):
         checks = {"version": __version__, "uptime_s": round(time.monotonic() - _STARTED)}
-        if path == "/readyz":
+        if path in ("/readyz", "/readyz/worker"):
             try:
-                store.db.execute("SELECT 1").fetchone()
+                online = store.worker_online()
             except Exception:  # noqa: BLE001 - readiness must not 500
                 logger.exception("readiness db check failed")
                 self._error(503, "unavailable", "store_unavailable")
                 return
             checks["store"] = "ok"
+            checks["worker"] = "online" if online else "offline"
+            if path == "/readyz/worker" and not online:
+                return self._reply(503, {"status": "unavailable", "checks": checks})
         return self._reply(200, {"status": "ok", "checks": checks})
 
     # -- server-sent events --------------------------------------------------
@@ -326,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
         start = time.monotonic()
         try:
             path = urlparse(self.path).path
-            if path in ("/healthz", "/readyz"):
+            if path in ("/healthz", "/readyz", "/readyz/worker"):
                 return self._health(path)
             if path.startswith("/api/"):
                 if not self._authorized():
@@ -416,6 +465,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- GET routes ----------------------------------------------------------
 
     def _route_get(self, parts):
+        if len(parts) == 4 and parts[:2] == ["api", "exports"] and parts[3] == "download":
+            return self._download_export(parts[2])
         if parts == ["api", "novels"]:
             return self._reply(200, store.novels())
         if len(parts) == 3 and parts[:2] == ["api", "novels"]:
@@ -483,7 +534,11 @@ class Handler(BaseHTTPRequestHandler):
                     novel_id=(query.get("novel_id") or [None])[0],
                 ),
             )
-        if len(parts) == 5 and parts[:2] == ["api", "novels"] and parts[4] == "runs":
+        if (
+            len(parts) == 5
+            and parts[:2] == ["api", "novels"]
+            and parts[3:] == ["runs", "latest"]
+        ):
             self._novel_or_404(parts[2])
             run = CheckpointRepository(store).latest_run_for_novel(parts[2])
             return self._reply(200, {"run": run})
@@ -570,9 +625,7 @@ class Handler(BaseHTTPRequestHandler):
             # rejected config must not leave an orphan PENDING job behind that a
             # worker would then silently start with default settings.
             run_config = _sanitize_run_config(data.get("config"))
-            job, created = store.create_job(parts[2], number)
-            if run_config:
-                job = store.set_job_config(job["id"], run_config)
+            job, created = store.create_job(parts[2], number, config=run_config)
             return self._reply(202 if created else 200, job)
 
         # POST /api/jobs/<id>/cancel
@@ -585,12 +638,9 @@ class Handler(BaseHTTPRequestHandler):
         # POST /api/novels/<id>/continue
         if len(parts) == 4 and parts[:2] == ["api", "novels"] and parts[3] == "continue":
             novel = self._novel_or_404(parts[2])
-            store.set_paused(parts[2], False)
             self._assert_chapter_generatable(novel, novel["current_chapter"] + 1)
             run_config = _sanitize_run_config(data.get("config"))
-            job, created = store.create_job(parts[2], novel["current_chapter"] + 1)
-            if run_config:
-                job = store.set_job_config(job["id"], run_config)
+            job, created = store.create_job(parts[2], novel["current_chapter"] + 1, config=run_config, resume=True)
             try:
                 count = max(1, int(data.get("count", 1)))
             except (TypeError, ValueError):
@@ -607,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # POST /api/chapters/<id>/export
         if len(parts) == 4 and parts[:2] == ["api", "chapters"] and parts[3] == "export":
-            return self._export_chapter(data)
+            return self._export_chapter(parts[2], data)
 
         # POST /api/chapters/<id>/publish | /manual-publish
         if len(parts) == 4 and parts[:2] == ["api", "chapters"] and parts[3] in ("publish", "manual-publish"):
@@ -620,9 +670,14 @@ class Handler(BaseHTTPRequestHandler):
                 number = int(data.get("chapterNumber"))
             except (TypeError, ValueError):
                 raise ApiError(400, "invalid_request", "chapterNumber_must_be_an_integer")
-            if store.chapter(nid, number) is None:
-                raise ApiError(404, "not_found", "Chapter not found")
-            store.manual_publish(nid, number, data)
+            chapter = self._match_chapter(parts[2], nid, number)
+            receipt = store.current_receipt(chapter, data.get("exportId"))
+            stream = self._verified_file(receipt["id"]) if receipt else None
+            if stream is None:
+                raise ApiError(409, "conflict", "export_missing_or_changed")
+            stream.close()
+            store.manual_publish(nid, number, {**data, "exportId": receipt["id"]}, chapter_id=parts[2],
+                                 expected_updated_at=data.get("expectedUpdatedAt", chapter["updated_at"]))
             return self._reply(200, _public_chapter(store.chapter(nid, number)))
 
         # POST /api/chapters/<id>/review
@@ -642,35 +697,39 @@ class Handler(BaseHTTPRequestHandler):
                 # "recent context" window, otherwise its own prose is reported
                 # as recent_chapter_overlap.
                 store.recent(chapter["novel_id"], before=chapter["number"]),
-                _bible_chapter_length(bible),
+                store.chapter_target(chapter, _bible_chapter_length(bible)),
             )
-            store.record_review(parts[2], result)
+            result["targetWords"] = store.chapter_target(chapter, _bible_chapter_length(bible))
+            result["bibleVersion"] = novel["story_bible_version"]
+            store.record_review(parts[2], result,
+                                expected_updated_at=data.get("expectedUpdatedAt", chapter["updated_at"]),
+                                expected_bible_version=novel["story_bible_version"])
             return self._reply(200, result)
+
+        # POST /api/chapters/<id>/foreshadowing/{clear|register}
+        if (
+            len(parts) == 5 and parts[:2] == ["api", "chapters"]
+            and parts[3] == "foreshadowing" and parts[4] in ("clear", "register")
+        ):
+            return self._repair_foreshadowing(parts[2], data, register=parts[4] == "register")
 
         # POST /api/chapters/<id>/approve
         if len(parts) == 4 and parts[:2] == ["api", "chapters"] and parts[3] == "approve":
             chapter = store.chapter_by_id(parts[2])
             if chapter is None:
                 raise ApiError(404, "not_found", "Chapter not found")
-            # Server-side gate: approving is only meaningful for a chapter whose
-            # latest review actually passed. Relying on the UI alone would let a
-            # hand-crafted request approve an unreviewed/edited draft.
-            current_review = chapter.get("review") or {}
-            if not current_review.get("passed") or current_review.get("blockingIssues"):
-                raise ApiError(409, "conflict", "chapter_cannot_be_approved")
-            store.set_status(chapter["novel_id"], chapter["number"], "DRAFT_READY")
-            return self._reply(200, _public_chapter(store.chapter_by_id(parts[2])))
+            approved = store.approve_chapter(chapter["id"], data.get("expectedUpdatedAt"))
+            return self._reply(200, _public_chapter(approved))
 
         # POST /api/chapters/<id>/rewrite
-        # Serial overwrite rewrite: delete the newest unpublished chapter and
-        # re-queue its number to be regenerated from the Story Bible.
+        # Retain the previous draft while its replacement is pending.
         if len(parts) == 4 and parts[:2] == ["api", "chapters"] and parts[3] == "rewrite":
             if store.chapter_by_id(parts[2]) is None:
                 raise ApiError(404, "not_found", "Chapter not found")
-            job = store.rewrite_chapter(parts[2])
+            job = store.rewrite_chapter(parts[2], data.get("expectedUpdatedAt"))
             return self._reply(
                 202,
-                {"job": job, "chapterNumber": job["chapter_number"], "deleted": True},
+                {"job": job, "chapterNumber": job["chapter_number"], "deleted": False, "historyPreserved": True},
             )
 
         # POST /api/novels/<id>/pause
@@ -689,60 +748,196 @@ class Handler(BaseHTTPRequestHandler):
 
         raise ApiError(404, "not_found", "Route not found")
 
-    def _export_chapter(self, data):
+    def _repair_foreshadowing(self, chapter_id, data, register):
+        issue = data.get("blockingIssue")
+        prefix = "foreshadowing_not_open:"
+        if not isinstance(issue, str) or not issue.startswith(prefix) or not issue[len(prefix):]:
+            raise ApiError(400, "invalid_request", "foreshadowing_blocking_issue_required")
+        marker = issue[len(prefix):]
+        expected_updated_at = data.get("expectedUpdatedAt")
+        if not isinstance(expected_updated_at, str) or not expected_updated_at:
+            raise ApiError(400, "invalid_request", "expectedUpdatedAt_must_be_a_string")
+        expected_bible_version = data.get("expectedBibleVersion")
+        if isinstance(expected_bible_version, bool) or not isinstance(expected_bible_version, int):
+            raise ApiError(400, "invalid_request", "expectedBibleVersion_must_be_an_integer")
+
+        chapter = store.chapter_by_id(chapter_id)
+        if chapter is None:
+            raise ApiError(404, "not_found", "Chapter not found")
+        if chapter.get("updated_at") != expected_updated_at:
+            raise ApiError(409, "conflict", "chapter_changed_since_load")
+        if chapter.get("status") in ("PUBLISHED_MANUALLY", "CANCELLED"):
+            raise ApiError(409, "conflict", "chapter_is_terminal")
+        if chapter.get("status") in ("PENDING", "PLANNING", "GENERATING", "REVIEWING"):
+            raise ApiError(409, "conflict", "chapter_busy")
+
+        novel = store.get_novel(chapter["novel_id"])
+        if novel is None:
+            raise ApiError(404, "not_found", "Novel not found")
+        if novel["story_bible_version"] != expected_bible_version:
+            raise ApiError(409, "conflict", "story_bible_changed_since_load")
+        resolved = chapter.get("foreshadowing_resolved") or []
+        if not any(
+            (item.get("key") if isinstance(item, dict) else item) == marker
+            for item in resolved
+        ):
+            raise ApiError(409, "conflict", "foreshadowing_marker_not_found")
+
+        current_bible = novel.get("story_bible") or {}
+        new_bible = None
+        usage = {}
+        audit_detail = {"operation": "clear_marker"}
+        review_bible = current_bible
+        if register:
+            if service is None:
+                raise ApiError(503, "unavailable", "story_writer_service_unavailable")
+            try:
+                candidate, usage = service.generate_foreshadowing(chapter, current_bible, marker)
+            except DeepSeekError as exc:
+                status = 503 if exc.category == "configuration" else 502
+                raise ApiError(
+                    status, "foreshadowing_generation_failed", str(exc),
+                    {"category": exc.category},
+                ) from exc
+            foreshadowing = current_bible.get("foreshadowing", [])
+            if not isinstance(foreshadowing, list):
+                raise ApiError(409, "conflict", "story_bible_foreshadowing_must_be_an_array")
+            if any(isinstance(item, dict) and item.get("key") == candidate["key"] for item in foreshadowing):
+                raise ApiError(409, "conflict", "foreshadowing_key_already_exists")
+            entry = {
+                "key": candidate["key"],
+                "description": candidate["description"],
+                "status": "OPEN",
+                "introducedChapter": chapter["number"],
+            }
+            new_bible = dict(current_bible)
+            new_bible["foreshadowing"] = [*foreshadowing, entry]
+            review_bible = new_bible
+            audit_detail = {
+                "operation": "ai_register",
+                "key": entry["key"],
+                "model": usage.get("model"),
+                "inputTokens": usage.get("input_tokens", 0),
+                "outputTokens": usage.get("output_tokens", 0),
+            }
+
+        remaining = [
+            item for item in resolved
+            if (item.get("key") if isinstance(item, dict) else item) != marker
+        ]
+        review_output = chapter_as_output({**chapter, "foreshadowing_resolved": remaining})
+        result = review(
+            review_output,
+            review_bible,
+            store.recent(chapter["novel_id"], before=chapter["number"]),
+            store.chapter_target(chapter, _bible_chapter_length(review_bible)),
+        )
+        result["targetWords"] = store.chapter_target(chapter, _bible_chapter_length(review_bible))
+        result["bibleVersion"] = expected_bible_version + int(new_bible is not None)
+        try:
+            updated = store.repair_foreshadowing_marker(
+                chapter_id,
+                marker,
+                result,
+                expected_updated_at,
+                expected_bible_version,
+                new_bible=new_bible,
+                audit_detail=audit_detail,
+            )
+        except ValueError as exc:
+            if str(exc) == "chapter_not_found":
+                raise ApiError(404, "not_found", "Chapter not found") from exc
+            raise
+        return self._reply(200, {
+            "chapter": _public_chapter(updated),
+            "novel": store.get_novel(chapter["novel_id"]),
+        })
+
+    @staticmethod
+    def _match_chapter(cid, nid, number):
+        chapter = store.chapter_by_id(cid)
+        if chapter is None:
+            raise ApiError(404, "not_found", "Chapter not found")
+        if (chapter["novel_id"], chapter["number"]) != (nid, number):
+            raise ApiError(409, "conflict", "chapter_identity_mismatch")
+        return chapter
+
+    @staticmethod
+    def _verified_file(jid):
+        receipt = store.export_receipt(jid)
+        kind = "chapters"
+        if not receipt:
+            receipt = store.book_receipt(jid)
+            kind = "books"
+        if not receipt:
+            return None
+        root = (config.data_dir / "exports" / kind).resolve()
+        path = Path(receipt["path"])
+        if (path.is_symlink() or not path.is_file() or path.resolve().parent != root / jid
+                or path.suffix != "." + receipt["format"]):
+            return None
+        stream = path.open("rb")
+        try:
+            if (os.fstat(stream.fileno()).st_size == receipt["size"]
+                    and hashlib.file_digest(stream, "sha256").hexdigest() == receipt["sha256"]):
+                stream.seek(0)
+                return stream
+        except BaseException:
+            stream.close()
+            raise
+        stream.close()
+        return None
+
+    def _download_export(self, jid):
+        stream = self._verified_file(jid)
+        if stream is None:
+            raise ApiError(404, "not_found", "export_missing_or_changed")
+        with stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(Path(stream.name).name))
+            self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+            self.send_header("Cache-Control", "private, no-store")
+            self._security_headers()
+            self.end_headers()
+            self._resp_status = 200
+            try:
+                shutil.copyfileobj(stream, self.wfile, 65536)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _export_chapter(self, cid, data):
         nid = str(data.get("novelId", ""))
         try:
             number = int(data.get("chapterNumber"))
         except (TypeError, ValueError):
             raise ApiError(400, "invalid_request", "chapterNumber_must_be_an_integer")
-        novel = store.get_novel(nid)
-        chapter = store.chapter(nid, number) if novel else None
-        if not novel or chapter is None:
-            raise ApiError(404, "not_found", "Chapter not found")
         fmt = str(data.get("format", "txt"))
         if fmt not in EXPORT_FORMATS:
             raise ApiError(400, "invalid_request", "unsupported_export_format")
-
-        # Readiness check FIRST so we never leave an orphan export_job row behind.
-        ready = bool(
-            chapter.get("review", {}).get("passed")
-            and chapter.get("status") in ("DRAFT_READY", "WAITING_APPROVAL", "EXPORTED")
-        )
-        if not ready:
-            raise ApiError(409, "conflict", "chapter_not_ready_for_export")
-
-        existing = store.export_job(chapter, fmt)
-        if existing and existing["status"] == "SUCCEEDED":
-            return self._reply(
-                200,
-                {"path": existing["path"], "status": "EXPORTED", "idempotent": True},
-            )
-        export_job, _created = store.create_export_job(chapter, fmt)
+        chapter = self._match_chapter(cid, nid, number)
+        if data.get("expectedUpdatedAt", chapter["updated_at"]) != chapter["updated_at"]:
+            raise ApiError(409, "conflict", "chapter_changed_since_load")
+        novel = self._novel_or_404(nid)
+        job, _ = store.create_export_job(chapter, fmt)
+        url = f"/api/exports/{job['id']}/download"
+        cached = self._verified_file(job["id"])
+        if cached is not None:
+            cached.close()
+            if chapter["status"] == "EXPORTED":
+                return self._reply(200, {"path": job["path"], "status": "EXPORTED",
+                                         "downloadUrl": url, "idempotent": True})
         try:
-            path = export_chapter(chapter, novel, fmt, config.data_dir / "exports")
+            path = export_chapter(chapter, novel, fmt, config.data_dir / "exports" / "chapters" / job["id"])
+            store.complete_export_job(job, path, expected_updated_at=chapter["updated_at"])
         except ValueError as exc:
-            # exporters re-checks the review gate; keep the failure visible.
-            store.fail_export_job(export_job, f"ValueError: {exc}")
-            raise ApiError(409, "conflict", "chapter_not_ready_for_export") from exc
+            store.fail_export_job(job, "ValueError: " + str(exc))
+            raise ApiError(409, "conflict", str(exc)) from exc
         except OSError as exc:
-            # Persist the reason (instead of leaving the job PENDING forever) and
-            # return a stable error code rather than a bare 500.
-            store.fail_export_job(export_job, f"{type(exc).__name__}: {exc}")
-            logger.warning(
-                "export failed novel=%s chapter=%s format=%s error=%s",
-                nid, chapter["number"], fmt, type(exc).__name__,
-            )
+            store.fail_export_job(job, type(exc).__name__)
             raise ApiError(500, "export_failed", "chapter_export_failed") from exc
-        store.complete_export_job(export_job, path)
-        store.record_export(nid, chapter["number"])
-        return self._reply(
-            200,
-            {
-                "path": str(path),
-                "status": "EXPORTED",
-                "idempotent": chapter["status"] == "EXPORTED",
-            },
-        )
+        return self._reply(200, {"path": str(path), "status": "EXPORTED",
+                                 "downloadUrl": url, "idempotent": False})
 
     def _export_book(self, nid, data):
         """POST /api/novels/<id>/export-book: one complete-book file (txt/md)."""
@@ -754,7 +949,9 @@ class Handler(BaseHTTPRequestHandler):
         if not chapters:
             raise ApiError(409, "conflict", "no_published_chapters")
         try:
-            path = export_book(novel, chapters, fmt, config.data_dir / "exports")
+            jid = str(uuid.uuid4())
+            path = export_book(novel, chapters, fmt, config.data_dir / "exports" / "books" / jid)
+            store.record_book_file(jid, nid, fmt, path)
         except OSError as exc:
             logger.warning(
                 "book export failed novel=%s format=%s error=%s",
@@ -766,6 +963,7 @@ class Handler(BaseHTTPRequestHandler):
         })
         return self._reply(200, {
             "path": str(path), "format": fmt, "chapters": len(chapters),
+            "downloadUrl": f"/api/exports/{jid}/download",
         })
 
     def _rollback_chapter(self, cid, data):
@@ -798,10 +996,10 @@ class Handler(BaseHTTPRequestHandler):
                 changes[key] = value
         if not changes:
             raise ApiError(400, "invalid_request", "draft_version_has_no_editable_fields")
-        store.record_audit(chapter["novel_id"], "chapter_rollback", {
-            "chapter": chapter["number"], "version": version,
-        })
-        return self._reply(200, _public_chapter(store.update_draft(cid, changes)))
+        return self._reply(200, _public_chapter(store.update_draft(
+            cid, changes, expected_updated_at=data.get("expectedUpdatedAt", chapter["updated_at"]),
+            rollback_version=version,
+        )))
 
     # -- PATCH routes --------------------------------------------------------
 
@@ -812,14 +1010,23 @@ class Handler(BaseHTTPRequestHandler):
             bible = data.get("storyBible", data)
             if not isinstance(bible, dict):
                 raise ApiError(400, "invalid_request", "storyBible_must_be_an_object")
-            version = store.update_bible(parts[2], bible)
+            expected = data.get("expectedBibleVersion") if "storyBible" in data else None
+            if expected is not None and (type(expected) is not int or expected < 1):
+                raise ApiError(400, "invalid_request", "expectedBibleVersion_must_be_an_integer")
+            version = store.update_bible(parts[2], bible, expected_version=expected)
             return self._reply(200, {"version": version, "novel": store.get_novel(parts[2])})
 
         # PATCH /api/chapters/<id>
         if len(parts) == 3 and parts[:2] == ["api", "chapters"]:
             if store.chapter_by_id(parts[2]) is None:
                 raise ApiError(404, "not_found", "Chapter not found")
-            return self._reply(200, _public_chapter(store.update_draft(parts[2], data)))
+            payload = dict(data)
+            expected_updated_at = payload.pop("expectedUpdatedAt", None)
+            if expected_updated_at is not None and not isinstance(expected_updated_at, str):
+                raise ApiError(400, "invalid_request", "expectedUpdatedAt_must_be_a_string")
+            return self._reply(200, _public_chapter(store.update_draft(
+                parts[2], payload, expected_updated_at=expected_updated_at,
+            )))
 
         raise ApiError(404, "not_found", "Route not found")
 
@@ -827,11 +1034,24 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _check_bind(host: str, auth_token: str) -> None:
+    """An unauthenticated single-author session must stay on this host."""
+    if auth_token.strip() or host.casefold() == "localhost":
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    raise ConfigError("Set NOVEL_AUTH_TOKEN before listening outside loopback, or use NOVEL_HOST=127.0.0.1")
+
+
 def main():
     global config, store, service, STATIC_DIR
 
     load_env()  # .env is loaded before Config() so values are picked up.
     config = Config()  # raises ConfigError on malformed settings
+    _check_bind(config.host, config.auth_token)
     setup_logging(config.log_level, config.log_format)
     STATIC_DIR = resolve_static_dir(config.static_dir)
 
@@ -844,7 +1064,8 @@ def main():
     except Exception:  # noqa: BLE001
         logger.debug("server event prune skipped", exc_info=True)
 
-    host, port = config.host, config.port
+    host = "127.0.0.1" if config.host.casefold() == "localhost" else config.host
+    port = config.port
     try:
         httpd = NovelHTTPServer((host, port), Handler)
     except OSError as exc:

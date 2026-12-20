@@ -13,6 +13,8 @@ usage and the on-disk footprint, so dashboards and cron jobs agree with the app.
 """
 import argparse
 import json
+import os
+import tempfile
 import sqlite3
 import sys
 from pathlib import Path
@@ -52,30 +54,58 @@ def cmd_stats(args):
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def cmd_backup(args):
-    src = _db_path(args.db)
-    out = Path(args.out).expanduser()
-    if out.exists() and not args.force:
-        raise SystemExit(
-            f"refusing to overwrite existing backup: {out} (pass --force to replace)"
-        )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
+def _verified_counts(db):
+    if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        raise SystemExit("SQLite integrity check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise SystemExit("SQLite foreign key check failed")
+    expected = {"novels", "chapters", "story_bibles", "chapter_drafts", "jobs", "usage"}
+    present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not expected <= present:
+        raise SystemExit("incomplete novel database")
+    return {name: db.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in sorted(expected)}
+
+
+def cmd_verify(args):
+    db = sqlite3.connect(_db_path(args.db).resolve().as_uri() + "?mode=ro", uri=True)
     try:
-        source = sqlite3.connect(str(src))
+        print(json.dumps({"status": "ok", "counts": _verified_counts(db)}))
+    finally:
+        db.close()
+
+
+def cmd_backup(args):
+    src = _db_path(args.db).resolve()
+    out = Path(args.out).expanduser()
+    if (out.is_symlink() or (out.exists() and out.samefile(src))
+            or out.resolve() in {Path(str(src) + suffix) for suffix in ("-wal", "-shm", "-journal")}):
+        raise SystemExit("unsafe backup destination")
+    if out.exists() and not args.force:
+        raise SystemExit("backup already exists (pass --force to replace)")
+    if any(Path(str(out) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise SystemExit("target has active SQLite sidecars")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".novel-", suffix=".db", dir=out.parent)
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        source = sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)
         try:
-            dest = sqlite3.connect(str(tmp))
+            dest = sqlite3.connect(tmp)
             try:
-                # Online backup API: a consistent snapshot even while writers run.
                 source.backup(dest)
+                dest.execute("PRAGMA journal_mode=DELETE")
+                _verified_counts(dest)
             finally:
                 dest.close()
         finally:
             source.close()
-        tmp.replace(out)
+        if args.force:
+            tmp.replace(out)
+        else:
+            os.link(tmp, out)
     finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
     print(f"backup written: {out} ({_file_size(out)} bytes)")
 
 
@@ -108,6 +138,10 @@ def main(argv=None):
     p_backup.add_argument("--out", required=True, help="destination backup file path")
     p_backup.add_argument("--force", action="store_true", help="overwrite --out if it exists")
     p_backup.set_defaults(func=cmd_backup)
+
+    p_verify = sub.add_parser("verify", help="verify a SQLite backup without migrating it")
+    p_verify.add_argument("--db", required=True, help="backup database file")
+    p_verify.set_defaults(func=cmd_verify)
 
     p_vacuum = sub.add_parser("vacuum", help="checkpoint the WAL and reclaim space")
     p_vacuum.add_argument("--db", required=True, help="path to the SQLite database file")

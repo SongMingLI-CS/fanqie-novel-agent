@@ -8,6 +8,7 @@ on the same checkout.
 import contextlib
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -84,7 +85,14 @@ class ObservabilityTests(unittest.TestCase):
     def test_metrics_tracks_exports_and_publishes(self):
         nid = self.store.create_novel("发布统计", {"mainline": "主线"})["id"]
         self.store.create_job(nid, 1)
-        self.store.record_export(nid, 1)
+        ch = self.store.chapter(nid, 1)
+        self.store.update_draft(ch["id"], {"content": "统计专用正文"})
+        self.store.record_review(ch["id"], {"passed": True, "bibleVersion": 1})
+        approved = self.store.approve_chapter(ch["id"])
+        job, _ = self.store.create_export_job(approved, "txt")
+        path = Path(self.tmp.name) / "chapter.txt"
+        path.write_text(approved["content"], encoding="utf8")
+        self.store.complete_export_job(job, path)
         self.store.manual_publish(
             nid,
             1,
@@ -95,7 +103,7 @@ class ObservabilityTests(unittest.TestCase):
             },
         )
         m = self.store.metrics()
-        self.assertEqual(m["exports"]["total"], 0)  # record_export has no export job row
+        self.assertEqual(m["exports"]["total"], 1)
         self.assertEqual(m["publishes"]["total"], 1)
         self.assertEqual(m["publishes"]["byPlatform"]["测试平台"], 1)
         by_status = m["chapters"]["byStatus"]
@@ -174,6 +182,42 @@ class ObservabilityTests(unittest.TestCase):
             self.assertEqual(restored.metrics()["novels"]["total"], 0)
         finally:
             restored.close()
+
+    def test_backup_cannot_replace_its_own_source_or_another_temp_file(self):
+        nid = self.store.create_novel("副本边界", {})["id"]
+        self.store.close()
+        with self.assertRaises(SystemExit):
+            self._run_ops(["backup", "--db", str(self.db), "--out", str(self.db), "--force"])
+        temp_name = Path(self.tmp.name) / "copy.db.tmp"
+        temp_name.write_bytes(b"unrelated")
+        out = temp_name.with_suffix("")
+        self._run_ops(["backup", "--db", str(self.db), "--out", str(out)])
+        self.assertEqual(temp_name.read_bytes(), b"unrelated")
+        self._run_ops(["verify", "--db", str(out)])
+        with sqlite3.connect(out) as db:
+            self.assertEqual(db.execute("SELECT id FROM novels").fetchone()[0], nid)
+        db.close()
+
+    def test_upgrade_preserves_old_draft_and_initializes_additive_tables_once(self):
+        nid = self.store.create_novel("旧库夹具", {})["id"]
+        self.store.create_job(nid, 1)
+        cid = self.store.chapter(nid, 1)["id"]
+        self.store.update_draft(cid, {"content": "跨版本正文"})
+        names = ("generation_claims", "run_inputs", "usage_context", "export_integrity",
+                 "chapter_approvals", "rewrite_sources", "draft_targets", "book_files")
+        for table in names:
+            self.store.db.execute(f"DROP TABLE {table}")
+        self.store.close()
+        for _ in range(2):
+            restored = Store(self.db)
+            try:
+                self.assertEqual(restored.chapter_by_id(cid)["content"], "跨版本正文")
+                self.assertEqual(len(restored.draft_history(cid)), 1)
+                existing = {row[0] for row in restored.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertTrue(set(names) <= existing)
+                self.assertFalse(restored.db.execute("PRAGMA foreign_key_check").fetchall())
+            finally:
+                restored.close()
 
     def test_ops_vacuum_checkpoints_and_succeeds(self):
         self.store.close()

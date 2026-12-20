@@ -153,6 +153,19 @@ class ProcessOpsTests(unittest.TestCase):
         ready = self._get(f"{base}/readyz")
         self.assertEqual(ready["status"], "ok")
         self.assertEqual(ready["checks"]["store"], "ok")
+        self.assertEqual(ready["checks"]["worker"], "offline")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self._get(f"{base}/readyz/worker")
+        self.assertEqual(caught.exception.code, 503)
+        caught.exception.close()
+        store = Store(Path(self.tmp.name) / "novel.sqlite3")
+        try:
+            store.announce_worker("fixture")
+            self.assertEqual(self._get(f"{base}/readyz/worker")["checks"]["worker"], "online")
+            store.withdraw_worker("fixture")
+            self.assertEqual(self._get(f"{base}/readyz")["checks"]["worker"], "offline")
+        finally:
+            store.close()
 
     def test_frontend_served_from_static_dir(self):
         proc, base = self._spawn_server()
@@ -170,6 +183,14 @@ class ProcessOpsTests(unittest.TestCase):
         first = self._api(base, "POST", path, {})
         second = self._api(base, "POST", path, {})
         self.assertEqual(first["id"], second["id"])
+
+    def test_latest_run_endpoint_matches_documented_path(self):
+        _proc, base = self._spawn_server()
+        novel = self._api(base, "POST", "/api/novels", {"title": "Run路由测试"})
+
+        result = self._get(f"{base}/api/novels/{novel['id']}/runs/latest")
+
+        self.assertEqual(result, {"run": None})
 
     def test_generate_409_when_previous_chapter_unconfirmed(self):
         # Serial-confirm gate: when the "next" number already holds a finished
@@ -319,7 +340,9 @@ class ProcessOpsTests(unittest.TestCase):
         self.assertEqual(rc, 0, "graceful stop should exit with rc=0")
 
     def test_worker_sigterm_shuts_down_cleanly(self):
-        # An idle worker on an empty queue must drain promptly on graceful stop.
+        # Check the shared store across two real processes.
+        _, base = self._spawn_server()
+        self.assertEqual(self._get(f"{base}/readyz")["checks"]["worker"], "offline")
         proc = subprocess.Popen(
             [sys.executable, "-m", "novel_agent.worker"],
             cwd=ROOT,
@@ -340,8 +363,14 @@ class ProcessOpsTests(unittest.TestCase):
             if not line and proc.poll() is not None:
                 break
         self.assertTrue(started, "worker never logged its started banner")
+        while time.monotonic() < deadline:
+            if self._get(f"{base}/readyz")["checks"]["worker"] == "online":
+                break
+            time.sleep(0.05)
+        self.assertEqual(self._get(f"{base}/readyz/worker")["checks"]["worker"], "online")
         rc = self._graceful_rc(proc)
         self.assertEqual(rc, 0, "graceful stop should exit worker with rc=0")
+        self.assertEqual(self._get(f"{base}/readyz")["checks"]["worker"], "offline")
 
 
 if __name__ == "__main__":

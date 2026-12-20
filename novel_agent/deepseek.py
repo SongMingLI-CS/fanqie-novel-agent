@@ -11,6 +11,27 @@ class DeepSeekError(Exception):
         self.category=category; self.status=status; self.retry_after=retry_after
 
 
+def completion_url(base_url):
+    """Keep the configured API path prefix identical for both transports."""
+    parsed = urllib.parse.urlsplit(base_url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment):
+        raise DeepSeekError("Expected an HTTPS API base without credentials or query", "configuration")
+    return base_url.rstrip("/") + "/chat/completions"
+
+
+def token_usage(usage):
+    counts = usage if isinstance(usage, dict) else {}
+    prompt, output = counts.get("prompt_tokens"), counts.get("completion_tokens")
+    valid_input = type(prompt) is int and 0 <= prompt < 2 ** 63
+    valid_output = type(output) is int and 0 <= output < 2 ** 63
+    return {
+        "input_tokens": prompt if valid_input else 0,
+        "output_tokens": output if valid_output else 0,
+        "usage_known": valid_input and valid_output,
+    }
+
+
 class DeepSeekClient:
     def __init__(self, config, opener=None): self.config=config; self.opener=opener; self._injected=opener is not None
 
@@ -24,7 +45,7 @@ class DeepSeekClient:
         payload={'model':self.config.model,'messages':[{'role':'system','content':system},{'role':'user','content':user}], 'max_tokens':self.config.max_tokens, 'stream':True, 'stream_options':{'include_usage':True},'response_format':{'type':'json_object'},'thinking':{'type':self.config.thinking}}
         if self.config.thinking=='enabled': payload['reasoning_effort']=self.config.reasoning_effort
         body=json.dumps(payload,ensure_ascii=False).encode()
-        request=urllib.request.Request(self.config.base_url.rstrip('/')+'/chat/completions',body,{'Authorization':'Bearer '+api_key,'Content-Type':'application/json'})
+        request=urllib.request.Request(completion_url(self.config.base_url),body,{'Authorization':'Bearer '+api_key,'Content-Type':'application/json'})
         started=time.monotonic(); last=None
         for attempt in range(self.config.max_retries+1):
             try:
@@ -39,11 +60,16 @@ class DeepSeekClient:
                 message=message['content']; usage=data.get('usage',{})
                 if not message.strip(): raise DeepSeekError('DeepSeek returned empty message.content','empty_content')
                 elapsed=round((time.monotonic()-started)*1000); logger.info('deepseek request succeeded status=200 duration_ms=%s',elapsed)
-                return message, {'model':self.config.model,'prompt_version':PROMPT_VERSION,'input_tokens':usage.get('prompt_tokens',0),'output_tokens':usage.get('completion_tokens',0),'duration_ms':elapsed,'request_status':'succeeded'}
+                return message, {'model':self.config.model,'prompt_version':PROMPT_VERSION,**token_usage(usage),'duration_ms':elapsed,'request_status':'succeeded'}
             except Exception as exc:
                 last=exc if isinstance(exc,DeepSeekError) else self._classified_error(exc)
                 logger.warning('deepseek request failed category=%s status=%s attempt=%s duration_ms=%s',last.category,last.status or '-',attempt+1,round((time.monotonic()-started)*1000))
-                if attempt >= self.config.max_retries or last.category in ('configuration','http_400','http_401','http_404'): break
+                if attempt >= self.config.max_retries or last.category in (
+                    "configuration", "http_400", "http_401", "http_404", "stream_interrupted",
+                    "stream_read_timeout", "stream_parse_error", "output_truncated",
+                    "overall_timeout", "empty_content",
+                ):
+                    break
                 delay=last.retry_after if last.retry_after is not None else min(2 ** attempt,8)
                 time.sleep(max(0,min(delay,30)))
         raise DeepSeekError(f'DeepSeek request failed after retries: {last.category}',last.category,last.status)

@@ -43,6 +43,15 @@ class EventRepository:
             chapter = None
         row = (novel_id, run_id, event_type, dumps(payload), chapter, now())
         with self.tx():
+            if payload.get("generation") and payload.get("job_id"):
+                row_owner = self.db.execute(
+                    "SELECT 1 FROM generation_claims g JOIN jobs j ON g.job_id=j.id "
+                    "WHERE j.id=? AND j.novel_id=? AND g.generation=? AND j.status!='CANCELLED' "
+                    "AND (j.status!='RUNNING' OR j.locked_until>?)",
+                    (payload["job_id"], novel_id, payload["generation"], now())
+                ).fetchone()
+                if not row_owner:
+                    return None
             cursor = self.db.execute(
                 "INSERT INTO events(novel_id, run_id, type, payload, chapter, created_at) "
                 "VALUES (?,?,?,?,?,?)",

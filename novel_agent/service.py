@@ -28,6 +28,7 @@ class NovelService:
         self.prompts = PromptManager(self.root)
         self._delta_buf = ""
         self._delta_since = 0.0
+        self._event_job = None
 
     # -- live event helpers ---------------------------------------------------
 
@@ -36,6 +37,12 @@ class NovelService:
         if not self.events:
             return
         try:
+            job = self._event_job
+            if job and job["novel_id"] == novel_id:
+                payload = {
+                    **(payload or {}), "job_id": job["id"],
+                    "attempt": job["attempts"], "generation": job["_generation"],
+                }
             self.events.publish(novel_id, run_id, event_type, payload or {})
         except Exception:  # noqa: BLE001
             logger.debug("event publish failed type=%s", event_type)
@@ -98,16 +105,59 @@ class NovelService:
         compact = {key: _bounded(value) for key, value in bible.items()}
         encoded = json.dumps(compact, ensure_ascii=False)
         return compact if len(encoded) <= limit else {'contextTruncated': True, 'facts': encoded[:max(0, limit - 100)]}
+
+    def generate_foreshadowing(self, chapter, bible, invalid_marker):
+        """Ask the configured model for one grounded, structured open clue."""
+        system = (
+            "你是严谨的长篇小说设定编辑。只能根据给定的章节正文、审查标记和故事圣经，"
+            "整理一个有依据、可在后文回收的伏笔；不要把猜测写成正文已经证实的事实。"
+            "只返回 JSON 对象，字段必须为 key（简短且唯一的稳定标识）和 description（中文说明），"
+            "不要返回 Markdown、代码围栏或其他字段。"
+        )
+        context = {
+            "chapterNumber": chapter.get("number"),
+            "chapterTitle": chapter.get("title", ""),
+            "chapterGoal": chapter.get("goal", ""),
+            "chapterSummary": chapter.get("summary", ""),
+            "chapterContent": chapter.get("content", ""),
+            "invalidResolvedMarker": invalid_marker,
+            "storyBible": self.compact_bible(bible),
+        }
+        raw, usage = self.client.complete(
+            system,
+            "请基于以下真实章节与设定提出一条待回收伏笔。不要复制错误的‘已回收’标记，"
+            "而要将它改写为适合在后续章节保持 OPEN 的清晰线索。\n\n"
+            + json.dumps(context, ensure_ascii=False),
+        )
+        try:
+            output = parse_output(raw)
+        except DeepSeekError as exc:
+            raise DeepSeekError("model returned invalid foreshadowing JSON", "invalid_foreshadowing") from exc
+        if not isinstance(output, dict):
+            raise DeepSeekError("model foreshadowing JSON must be an object", "invalid_foreshadowing")
+        key = output.get("key")
+        description = output.get("description")
+        if not isinstance(key, str) or not key.strip() or len(key.strip()) > 120:
+            raise DeepSeekError("model foreshadowing key must be 1 to 120 characters", "invalid_foreshadowing")
+        if not isinstance(description, str) or not description.strip() or len(description.strip()) > 2000:
+            raise DeepSeekError("model foreshadowing description must be 1 to 2000 characters", "invalid_foreshadowing")
+        return {"key": key.strip(), "description": description.strip()}, usage
+
+    def _begin(self, job):
+        leased = self.store.start_execution(job, self.config.job_timeout)
+        chapter = self.store.chapter(leased["novel_id"], leased["chapter_number"])
+        leased["_draft"] = self.store._draft_id(chapter["id"])
+        self._event_job = leased
+        self._delta_buf = ""
+        return leased
+
     def process(self, job):
+        job = self._begin(job)
         novel, recent, bible, skill = self.context(job['novel_id'], job['chapter_number'])
-        self.store.set_status(job['novel_id'], job['chapter_number'], 'PLANNING')
+        job['_bible_version'] = novel['story_bible_version']
+        self.store.set_generation_status(job, 'PLANNING')
         if novel['paused']:
-            self.store.set_status(job['novel_id'], job['chapter_number'], 'CANCELLED')
-            self.store.db.execute(
-                "UPDATE jobs SET status='CANCELLED',error=? WHERE id=?",
-                ('novel_paused', job['id']),
-            )
-            self.store.db.commit()
+            self.store.cancel_job(job["id"], expected=job)
             return False
 
         run_config = self._run_config(job)
@@ -117,7 +167,7 @@ class NovelService:
                 job, stages, run_config['targetWords'], run_config['autoExportTxt'],
                 novel, recent, bible, skill,
             )
-        return self._compose(job, novel, recent, bible, skill, run_config['targetWords'])
+        return self._compose(job, novel, recent, bible, skill, run_config['targetWords'], run_config['autoExportTxt'])
 
     def _run_config(self, job):
         """Resolve the per-run generation config from the job, else the env default."""
@@ -143,38 +193,45 @@ class NovelService:
         auto_export = bool(cfg.get('autoExportTxt', self.config.auto_export_txt))
         return {'stages': stages, 'targetWords': target_words, 'autoExportTxt': auto_export}
 
-    def complete_structured(self, job, system, user, validate, ctx):
-        """One structured call, with a single bounded repair retry on bad JSON.
+    def _observe(self, job, usage, stage, index, error=None):
+        response = {
+            **usage,
+            "model": usage.get("model", self.config.model),
+            "prompt_version": self.prompts.version,
+            "request_status": "failed" if error is not None else "succeeded",
+            "error": error or "",
+            "stage": stage or "chapter", "repair": bool(index),
+            "usage_known": bool(usage.get("usage_known", True)) and all(
+                type(usage.get(key)) is int and usage[key] >= 0
+                for key in ("input_tokens", "output_tokens")
+            ),
+        }
+        self.store.record_response(job, response)
+        return {**response, "_recorded": True}
 
-        Raises :class:`StageAbort` after recording usage and scheduling the job
-        for retry/failure. Non-``DeepSeekError`` exceptions (e.g. a code-level
-        crash) intentionally propagate so the worker can mark the job crashed.
-        """
-        json_failure = False
-        first_failure = ''
-        try:
-            raw, usage = self.client.complete(system, user)
+    def complete_structured(self, job, system, user, validate, ctx, stage=None):
+        first_failure = ""
+        for index in range(2):
+            self.store.check_claim(job)
+            message = user if index == 0 else user + "\n" + self.prompts.render("repair", {})
+            usage, raw = {}, None
             try:
+                raw, usage = self.client.complete(system, message)
                 output = validate(parse_output(raw), ctx)
-            except DeepSeekError:
-                json_failure = True
-                first_failure = response_summary(raw)
-                repair = self.prompts.render('repair', {})
-                raw, usage = self.client.complete(system, user + '\n' + repair)
-                output = validate(parse_output(raw), ctx)
-        except DeepSeekError as exc:
-            detail = str(exc)
-            if json_failure:
-                detail += '; first_response_summary=' + first_failure
-            self.store.record_usage(
-                job, self.config.model, self.prompts.version, 'failed', detail
-            )
-            retry = self.store.fail_job(
-                job, detail, 0 if json_failure else self.config.max_job_attempts
-            )
-            raise StageAbort(retry) from exc
-        usage = {**usage, 'prompt_version': self.prompts.version}
-        return output, raw, usage
+            except DeepSeekError as exc:
+                detail = str(exc)
+                if first_failure:
+                    detail += "; first_response_summary=" + first_failure
+                self._observe(job, usage, stage, index, detail)
+                if raw is not None and index == 0:
+                    first_failure = response_summary(raw)
+                    continue
+                retry = self.store.fail_job(job, detail, 0 if index else self.config.max_job_attempts)
+                raise StageAbort(retry, detail) from exc
+            result = self._observe(job, usage, stage, index)
+            self.store.check_claim(job)
+            return output, raw, result
+
     # -- streaming (async) entry point ---------------------------------------
 
     async def process_stream(self, job):
@@ -185,17 +242,14 @@ class NovelService:
         """
         if self.async_client is None:
             raise RuntimeError("NovelService is not configured with an async client")
+        job = self._begin(job)
         nid, number = job["novel_id"], job["chapter_number"]
         novel, recent, bible, skill = self.context(nid, number)
-        self.store.set_status(nid, number, "PLANNING")
+        job["_bible_version"] = novel["story_bible_version"]
+        self.store.set_generation_status(job, "PLANNING")
         self._emit(nid, None, "chapter.status", {"chapter": number, "status": "PLANNING"})
         if novel["paused"]:
-            self.store.set_status(nid, number, "CANCELLED")
-            self.store.db.execute(
-                "UPDATE jobs SET status='CANCELLED',error=? WHERE id=?",
-                ("novel_paused", job["id"]),
-            )
-            self.store.db.commit()
+            self.store.cancel_job(job["id"], expected=job)
             self._emit(nid, None, "chapter.status", {"chapter": number, "status": "CANCELLED"})
             return False
         run_config = self._run_config(job)
@@ -214,45 +268,44 @@ class NovelService:
         """Consume the async token stream, publishing throttled deltas."""
         parts = []
         usage = {}
-        async for chunk in self.async_client.stream(system, user):
-            if chunk["type"] == "delta":
-                parts.append(chunk["text"])
-                self._publish_delta(job, stage, chunk["text"])
-            elif chunk["type"] == "usage":
-                usage = chunk["usage"]
-        self._flush_delta(job, stage)
+        self._delta_buf = ""
+        try:
+            async for chunk in self.async_client.stream(system, user):
+                if chunk["type"] == "delta":
+                    parts.append(chunk["text"])
+                    self._publish_delta(job, stage, chunk["text"])
+                elif chunk["type"] == "usage":
+                    usage = chunk["usage"]
+            self._flush_delta(job, stage)
+        finally:
+            self._delta_buf = ""
         text = "".join(parts)
         if not text.strip():
             raise DeepSeekError("DeepSeek returned empty message.content", "empty_content")
         return text, usage
 
     async def complete_structured_async(self, job, system, user, validate, ctx, stage=None):
-        """Async twin of :meth:`complete_structured` with live token events."""
-        json_failure = False
         first_failure = ""
-        try:
-            text, usage = await self._stream_collect(job, system, user, stage)
+        for index in range(2):
+            self.store.check_claim(job)
+            message = user if index == 0 else user + "\n" + self.prompts.render("repair", {})
+            usage, raw = {}, None
             try:
-                output = validate(parse_output(text), ctx)
-            except DeepSeekError:
-                json_failure = True
-                first_failure = response_summary(text)
-                repair = self.prompts.render("repair", {})
-                text, usage = await self._stream_collect(job, system, user + "\n" + repair, stage)
-                output = validate(parse_output(text), ctx)
-        except DeepSeekError as exc:
-            detail = str(exc)
-            if json_failure:
-                detail += "; first_response_summary=" + first_failure
-            self.store.record_usage(
-                job, self.config.model, self.prompts.version, "failed", detail
-            )
-            retry = self.store.fail_job(
-                job, detail, 0 if json_failure else self.config.max_job_attempts
-            )
-            raise StageAbort(retry) from exc
-        usage = {**usage, "prompt_version": self.prompts.version}
-        return output, text, usage
+                raw, usage = await self._stream_collect(job, system, message, stage)
+                output = validate(parse_output(raw), ctx)
+            except DeepSeekError as exc:
+                detail = str(exc)
+                if first_failure:
+                    detail += "; first_response_summary=" + first_failure
+                self._observe(job, usage, stage, index, detail)
+                if raw is not None and index == 0:
+                    first_failure = response_summary(raw)
+                    continue
+                retry = self.store.fail_job(job, detail, 0 if index else self.config.max_job_attempts)
+                raise StageAbort(retry, detail) from exc
+            result = self._observe(job, usage, stage, index)
+            self.store.check_claim(job)
+            return output, raw, result
 
     async def _compose_stream(self, job, novel, recent, bible, skill, target_words, auto_export):
         system = self.prompts.system()
@@ -262,10 +315,11 @@ class NovelService:
             "storyBible": bible,
             "recentChapterSummaries": [x.get("summary", "") for x in recent],
             "chapterNumber": job["chapter_number"],
+            "targetWords": target_words,
             "request": request,
         }, ensure_ascii=False)
         nid, number = job["novel_id"], job["chapter_number"]
-        self.store.set_status(nid, number, "GENERATING")
+        self.store.set_generation_status(job, "GENERATING")
         self._emit(nid, None, "chapter.status", {"chapter": number, "status": "GENERATING"})
 
         def _validate(value, _ctx):
@@ -294,7 +348,7 @@ class NovelService:
         })
         return passed
 
-    def _compose(self, job, novel, recent, bible, skill, target_words):
+    def _compose(self, job, novel, recent, bible, skill, target_words, auto_export):
         system = self.prompts.system()
         request = self.prompts.render('request', {})
         prompt = json.dumps({
@@ -302,9 +356,10 @@ class NovelService:
             'storyBible': bible,
             'recentChapterSummaries': [x.get('summary', '') for x in recent],
             'chapterNumber': job['chapter_number'],
+            'targetWords': target_words,
             'request': request,
         }, ensure_ascii=False)
-        self.store.set_status(job['novel_id'], job['chapter_number'], 'GENERATING')
+        self.store.set_generation_status(job, 'GENERATING')
 
         def _validate(value, _ctx):
             return validate_chapter_output(value, job['chapter_number'])
@@ -315,12 +370,12 @@ class NovelService:
             return False
         return self.finalize(
             job, output, raw, usage, novel, recent, bible,
-            target_words, self.config.auto_export_txt,
+            target_words, auto_export,
         )
 
     def finalize(self, job, output, raw, usage, novel, recent, bible, target_words, auto_export):
         nid, number = job['novel_id'], job['chapter_number']
-        self.store.set_status(nid, number, 'REVIEWING')
+        self.store.set_generation_status(job, 'REVIEWING')
         rules = bible.get('styleRules', {}) if isinstance(bible, dict) else {}
         default_target = rules.get('chapterLength', 0) if isinstance(rules, dict) else 0
         target = int(target_words) if target_words else (int(default_target) if isinstance(default_target, int) else 0)
@@ -328,17 +383,20 @@ class NovelService:
         # untruncated) so registered native-schema characters and canon facts are
         # never misread because they happened to fall outside the prompt digest.
         result = review(output, novel['story_bible'], recent, target)
+        result['targetWords'] = target
+        result['bibleVersion'] = novel['story_bible_version']
         proposed = {
             'currentChapter': number,
             'stateChanges': output.get('stateChanges', []),
             'events': output.get('eventsIntroduced', []),
+            'foreshadowingAdded': output.get('foreshadowingAdded', []),
             'foreshadowingResolved': output.get('foreshadowingResolved', []),
         }
         self.store.save_generation(job, output, raw, result, usage, proposed)
         if result['passed'] and auto_export:
             chapter = self.store.chapter(nid, number)
             try:
-                path = export_chapter(chapter, novel, 'txt', self.config.data_dir / 'exports')
+                path = export_chapter(chapter, novel, 'txt', self.config.data_dir / 'previews' / job['id'])
                 logger.info('automatic draft txt exported chapter=%s path=%s', number, path)
             except OSError as exc:
                 logger.warning(

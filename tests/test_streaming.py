@@ -81,6 +81,23 @@ class AsyncPipelineTests(unittest.TestCase):
             async_client=stream_client, events=EventRepository(self.store),
         )
 
+    def test_stream_events_do_not_mix_interrupted_and_resumed_deltas(self):
+        class Partial:
+            async def stream(self, system, user):
+                yield {"type": "delta", "text": "partial"}
+                raise DeepSeekError("interrupted", "stream_interrupted")
+
+        job, _ = self.store.create_job(self.novel["id"], 1)
+        svc = self._service(Partial())
+        svc._delta_since = float("inf")
+        self.assertFalse(asyncio.run(svc.process_stream(job)))
+        self.assertEqual(svc._delta_buf, "")
+        events = svc.events.read_since(self.novel["id"], 0)
+        first = next(e for e in events if e["type"] == "chapter.status")
+        self.assertEqual(first["payload"]["job_id"], job["id"])
+        self.assertTrue(first["payload"]["generation"])
+        self.assertTrue(first["payload"]["attempt"] >= 1)
+
     def test_compose_stream_persists_and_emits_delta_events(self):
         job, _ = self.store.create_job(self.novel["id"], 1)
         client = StreamClient([chapter_json()])
@@ -123,6 +140,30 @@ class AsyncPipelineTests(unittest.TestCase):
         self.assertIn("tcp", row["error"])
         failed = [u for u in self.store.usage(self.novel["id"]) if u["request_status"] == "failed"]
         self.assertTrue(failed)
+
+    def test_terminal_model_configuration_error_is_saved_on_run_and_stage(self):
+        job, _ = self.store.create_job(self.novel["id"], 1)
+        self.store.set_job_config(job["id"], {"stages": ["outline"]})
+        self.store.db.execute("UPDATE jobs SET attempts=3 WHERE id=?", (job["id"],))
+        self.store.db.commit()
+        client = StreamClient([DeepSeekError("DEEPSEEK_API_KEY is not configured", "configuration")])
+        svc = self._service(client)
+
+        self.assertFalse(asyncio.run(svc.process_stream(self.store.get_job(job["id"]))))
+
+        failed_job = self.store.get_job(job["id"])
+        self.assertEqual(failed_job["status"], "FAILED")
+        self.assertIn("DEEPSEEK_API_KEY is not configured", failed_job["error"])
+        repo = CheckpointRepository(self.store)
+        run = repo.find_run(job["id"])
+        self.assertEqual(run["status"], "FAILED")
+        self.assertIn("DEEPSEEK_API_KEY is not configured", run["error"])
+        stage = repo.latest_run_for_novel(self.novel["id"])["stagesDetail"][0]
+        self.assertEqual(stage["state"], "FAILED")
+        self.assertIn("DEEPSEEK_API_KEY is not configured", stage["error"])
+        self.assertTrue(stage["finished_at"])
+
+
 class SseEndpointTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
