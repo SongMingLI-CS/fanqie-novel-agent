@@ -87,6 +87,17 @@ class WritingMeterTests(unittest.TestCase):
                          ("failed", 1, 3))
         self.assertNotIn("private-output", row["error"])
 
+    def test_second_failure_does_not_store_first_draft_in_error_text(self):
+        self.client.complete.side_effect = [("private-draft", USAGE), ("not-json", USAGE)]
+        with self.assertRaises(StageAbort) as raised:
+            self.call()
+        rows = self.read_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertIn("first_response_summary=text(chars=13)", rows[1]["error"])
+        self.assertNotIn("private-draft", repr(rows))
+        self.assertNotIn("private-draft", str(raised.exception))
+        self.assertNotIn("private-draft", repr(self.store.get_job(self.job["id"])))
+
     def test_invalid_output_and_repair_each_use_one_row(self):
         self.client.complete.side_effect = [("not-json", USAGE), ("{}", USAGE)]
         _, _, result = self.call()

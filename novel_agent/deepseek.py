@@ -176,8 +176,9 @@ class DeepSeekClient:
 
 
 def response_summary(text, limit=500):
-    compact=' '.join(str(text).split())
-    return compact[:limit] + ('…' if len(compact) > limit else '')
+    """Expose only input shape in new error records, never the manuscript."""
+    summary = f"text(chars={len(text)})" if isinstance(text, str) else "non_text"
+    return summary[:max(0, limit)]
 
 
 def parse_output(text):

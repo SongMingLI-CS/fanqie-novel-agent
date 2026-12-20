@@ -2,7 +2,6 @@ import hashlib
 import ipaddress
 import uuid
 import json
-import shutil
 import logging
 import os
 import signal
@@ -185,6 +184,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
 
+    def handle_one_request(self):
+        self._resp_status = None
+        self._interrupted = False
+        super().handle_one_request()
+
+    def _send(self, operation, *args):
+        """Only client I/O belongs here. A store or file error must reach dispatch."""
+        try:
+            operation(*args)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+            self._interrupted = True
+            return False
+        return True
+
+    def _finish_headers(self, status):
+        self._resp_status = status
+        return self._send(self.end_headers)
+
     def _reply(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -192,17 +210,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self._security_headers()
-        self.end_headers()
-        self._resp_status = status
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        if self._finish_headers(status):
+            self._send(self.wfile.write, body)
 
     def _error(self, status, code, message, details=None):
         self._reply(status, {"code": code, "message": message, "details": details or {}})
 
+    def _log_failure(self, exc):
+        logger.error("request failed: %s %s error=%s", self.command,
+                     self.path.partition("?")[0].partition("#")[0], type(exc).__name__)
+
     def _handle_error(self, exc):
+        if getattr(self, "_resp_status", None) is not None:
+            # Headers already started: appending a JSON error would corrupt the stream.
+            self.close_connection = True
+            self._interrupted = True
+            self._log_failure(exc)
+            return
         if isinstance(exc, ApiError):
             self._error(exc.status, exc.code, exc.message, exc.details)
             return
@@ -216,7 +240,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
             self._error(503, "db_locked", "Database is busy, please retry")
             return
-        logger.exception("request failed: %s %s", self.command, self.path)
+        self._log_failure(exc)
         self._error(500, "internal_error", "Request failed")
 
     def _read_body(self):
@@ -292,13 +316,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _log_request(self, start):
         """One structured line per HTTP request (status + timing)."""
-        status = getattr(self, "_resp_status", 500)
-        path = urlparse(self.path).path
+        status = getattr(self, "_resp_status", None) or 500
+        interrupted = getattr(self, "_interrupted", False)
+        path = self.path.partition("?")[0].partition("#")[0]
         duration_ms = round((time.monotonic() - start) * 1000)
         logger.info(
-            "http method=%s path=%s status=%s duration_ms=%s",
-            self.command, path, status, duration_ms,
-            extra={"fields": {"method": self.command, "path": path, "status": status, "duration_ms": duration_ms}},
+            "http method=%s path=%s status=%s duration_ms=%s interrupted=%s",
+            self.command, path, status, duration_ms, interrupted,
+            extra={"fields": {"method": self.command, "path": path, "status": status,
+                              "duration_ms": duration_ms, "interrupted": interrupted}},
         )
 
     # -- health --------------------------------------------------------------
@@ -309,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 online = store.worker_online()
             except Exception:  # noqa: BLE001 - readiness must not 500
-                logger.exception("readiness db check failed")
+                logger.error("readiness db check failed")
                 self._error(503, "unavailable", "store_unavailable")
                 return
             checks["store"] = "ok"
@@ -324,43 +350,41 @@ class Handler(BaseHTTPRequestHandler):
         """Resume retained events or instruct the client to refresh its snapshot."""
         repo = EventRepository(store)
         cursor, reset = repo.stream_cursor(novel_id, since, since_at=since_at, tail=tail)
-        try:
-            self.send_response(200)
-            if reset:
-                self.send_header("X-Event-Reset", str(cursor))
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Accel-Buffering", "no")
-            self._security_headers()
-            self.end_headers()
-        except (BrokenPipeError, ConnectionResetError):
+        self.send_response(200)
+        if reset:
+            self.send_header("X-Event-Reset", str(cursor))
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self._security_headers()
+        if not self._finish_headers(200):
             return
-        self._resp_status = 200
         last_beat = time.monotonic()
         idle_wait = 0.2
-        try:
-            while not _STOP_EVENT.is_set():
-                rows = repo.read_since(novel_id, cursor, limit=100)
-                for event in rows:
-                    payload = json.dumps(event, ensure_ascii=False)
-                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-                    cursor = int(event["id"])
-                if rows:
-                    self.wfile.flush()
-                    last_beat = time.monotonic()
-                    idle_wait = 0.2
-                    continue
-                if time.monotonic() - last_beat >= 15:
-                    # Keep-alive comment so proxies do not idle the connection.
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
-                    last_beat = time.monotonic()
-                    continue
-                # Adaptive idle backoff: fast while events flow, slow when quiet.
-                _STOP_EVENT.wait(idle_wait)
-                idle_wait = min(1.5, idle_wait + 0.2)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-            pass  # client went away / server is shutting down
+        while not _STOP_EVENT.is_set():
+            rows = repo.read_since(novel_id, cursor, limit=100)
+            for event in rows:
+                payload = json.dumps(event, ensure_ascii=False)
+                if not self._send(self.wfile.write, f"data: {payload}\n\n".encode("utf-8")):
+                    return
+                cursor = int(event["id"])
+            if rows:
+                if not self._send(self.wfile.flush):
+                    return
+                last_beat = time.monotonic()
+                idle_wait = 0.2
+                continue
+            if time.monotonic() - last_beat >= 15:
+                # Keep-alive comment so proxies do not idle the connection.
+                if not self._send(self.wfile.write, b": ping\n\n"):
+                    return
+                if not self._send(self.wfile.flush):
+                    return
+                last_beat = time.monotonic()
+                continue
+            # Adaptive idle backoff: fast while events flow, slow when quiet.
+            _STOP_EVENT.wait(idle_wait)
+            idle_wait = min(1.5, idle_wait + 0.2)
 
     # -- dispatch ------------------------------------------------------------
 
@@ -450,12 +474,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self._security_headers()
-        self.end_headers()
-        self._resp_status = 200
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        if self._finish_headers(200):
+            self._send(self.wfile.write, body)
 
     # -- GET routes ----------------------------------------------------------
 
@@ -924,12 +944,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
             self.send_header("Cache-Control", "private, no-store")
             self._security_headers()
-            self.end_headers()
-            self._resp_status = 200
-            try:
-                shutil.copyfileobj(stream, self.wfile, 65536)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            if not self._finish_headers(200):
+                return
+            while chunk := stream.read(65536):
+                if not self._send(self.wfile.write, chunk):
+                    return
 
     def _chapter_exports(self, cid):
         """List only verified files for this draft on demand, never on directory polls."""
