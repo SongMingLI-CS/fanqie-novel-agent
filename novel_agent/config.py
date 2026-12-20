@@ -8,6 +8,7 @@ Malformed numeric/boolean variables raise :class:`ConfigError` with a clear
 message instead of silently falling back, so misconfiguration fails loudly at
 startup rather than producing surprising behaviour mid-run.
 """
+import json
 import os
 from pathlib import Path
 
@@ -16,6 +17,34 @@ from .resources import default_data_dir
 
 class ConfigError(ValueError):
     """Raised when an environment variable cannot be parsed into its config type."""
+
+
+def normalize_stages(stages, *, pipeline=False):
+    """Require an ordered subset before applying the legacy chapter fallback."""
+    if not isinstance(stages, (list, tuple)):
+        raise ConfigError("stages_must_be_an_array")
+    order = ("outline", "chapter", "polish")
+    plan = list(stages)
+    if plan != [name for name in order if name in plan]:
+        raise ConfigError("invalid_stage_plan")
+    if pipeline and "chapter" not in plan:
+        raise ConfigError("invalid_stage_plan")
+    return ["chapter"] if plan and "chapter" not in plan else plan
+
+
+def checked_job_config(raw):
+    """Read both the old empty sentinel and JSON settings without rewriting history."""
+    if raw is None or raw == "":
+        return {}
+    try:
+        config = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, RecursionError):
+        raise ConfigError("invalid_job_config") from None
+    if not isinstance(config, dict):
+        raise ConfigError("invalid_job_config")
+    if "stages" in config:
+        return {**config, "stages": normalize_stages(config["stages"])}
+    return config
 
 
 def _env_str(name, default):
@@ -100,12 +129,6 @@ class Config:
         valid_levels = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
         if log_level not in valid_levels:
             raise ConfigError(f"NOVEL_LOG_LEVEL must be one of {sorted(valid_levels)}")
-        valid_stages = {"outline", "chapter", "polish"}
-        unknown = [s for s in agent_stages if s not in valid_stages]
-        if unknown:
-            raise ConfigError(
-                f"NOVEL_AGENT_STAGES must be a subset of {sorted(valid_stages)}, got {unknown!r}"
-            )
 
         self.data_dir = data_dir
         self.base_url = base_url
@@ -137,6 +160,10 @@ class Config:
         # Keyword overrides (used by tests) always win.
         for key, value in overrides.items():
             setattr(self, key, value)
+        try:
+            self.agent_stages = normalize_stages(self.agent_stages)
+        except ConfigError as exc:
+            raise ConfigError(f"NOVEL_AGENT_STAGES: {exc}") from exc
 
     def __repr__(self):
         return (

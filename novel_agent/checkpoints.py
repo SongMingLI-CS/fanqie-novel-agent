@@ -16,6 +16,7 @@ import json
 import uuid
 from contextlib import contextmanager
 
+from .config import normalize_stages
 from .models import RunStatus, StageState
 from .store import dumps, now
 
@@ -62,6 +63,7 @@ class CheckpointRepository:
         return run
 
     def create_run(self, job, stages, target_words, auto_export, fingerprint=""):
+        stages = normalize_stages(stages, pipeline=True)
         run_id = str(uuid.uuid4())
         ts = now()
         with self.tx():

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .config import checked_job_config
 from .models import ACTIVE, ChapterStatus, TERMINAL
 
 # Keep at most this many story_bibles rows per novel to stop unbounded table growth.
@@ -325,6 +326,8 @@ class Store:
         """
         if number < 1:
             raise ValueError("chapter_number_must_be_positive")
+        if config is not None:
+            config = checked_job_config(config)
         key = f"{nid}:{number}:{kind}"
         conn = self.db
         conn.execute("BEGIN IMMEDIATE")
@@ -344,11 +347,14 @@ class Store:
                 "SELECT * FROM jobs WHERE idempotency_key=?", (key,)
             ).fetchone()
             if existing and existing["status"] not in ("FAILED", "CANCELLED"):
-                if config is not None and json.loads(existing["config"] or "{}") != config:
+                prior = checked_job_config(existing["config"])
+                if config is not None and prior != config:
                     raise ValueError("job_configuration_conflict")
                 conn.commit()
                 return dict(existing), False
             if existing:
+                if config is None:
+                    checked_job_config(existing["config"])
                 current = self.chapter(nid, number)
                 if current and current["status"] not in ("FAILED", "CANCELLED", "PENDING"):
                     raise ValueError("chapter_changed_since_load")
@@ -533,6 +539,7 @@ class Store:
 
     def set_job_config(self, jid, config):
         """Attach an optional per-run generation config (stages/targetWords/...)."""
+        config = checked_job_config(config)
         with self.tx():
             if not self.db.execute(
                 "UPDATE jobs SET config=? WHERE id=? AND status='PENDING' AND attempts=0",
@@ -592,7 +599,7 @@ class Store:
         ).fetchone():
             raise ValueError("chapter_busy")
 
-    def rewrite_chapter(self, cid, expected_updated_at=None):
+    def rewrite_chapter(self, cid, expected_updated_at=None, *, config=None):
         """Queue a replacement while retaining drafts, exports, audit and usage."""
         ch = self.chapter_by_id(cid)
         if not ch:
@@ -645,6 +652,11 @@ class Store:
                 "SELECT config FROM jobs WHERE novel_id=? AND chapter_number=? AND kind='generate'",
                 (nid, number),
             ).fetchone()
+            settings = previous["config"] if previous else ""
+            if config is None:
+                checked_job_config(settings)
+            else:
+                settings = dumps(checked_job_config(config))
             conn.execute(
                 "UPDATE jobs SET kind='history:'||id,idempotency_key='history:'||id "
                 "WHERE novel_id=? AND chapter_number=? AND kind='generate'", (nid, number)
@@ -658,7 +670,7 @@ class Store:
             conn.execute(
                 "INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (jid, nid, number, "generate", "PENDING", key, 0, None, ts, "", ts, ts,
-                 previous["config"] if previous else ""),
+                 settings),
             )
             conn.execute(
                 "INSERT INTO rewrite_sources VALUES (?,?,?,?)",
@@ -701,6 +713,7 @@ class Store:
                 (status, now(), job["novel_id"], job["chapter_number"], *ACTIVE),
             )
             if not retry:
+                self._interrupt_run(job["id"], error, now())
                 self._restore_rewrite(job["id"])
         return retry
 

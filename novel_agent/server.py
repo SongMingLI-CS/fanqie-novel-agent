@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from . import __version__
 from .auth import authorize
 from .checkpoints import CheckpointRepository
-from .config import Config, ConfigError
+from .config import Config, ConfigError, normalize_stages
 from .deepseek import DeepSeekClient, DeepSeekError
 from .envfile import load_env
 from .events import EventRepository
@@ -123,11 +123,10 @@ def _sanitize_run_config(data):
     if "stages" in data:
         if not isinstance(data["stages"], list):
             raise ApiError(400, "invalid_request", "stages_must_be_an_array")
-        known = ("outline", "chapter", "polish")
-        stages = [s for s in data["stages"] if s in known]
-        if stages and "chapter" not in stages:
-            stages = ["chapter"]
-        result["stages"] = stages
+        try:
+            result["stages"] = normalize_stages(data["stages"])
+        except ConfigError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
     if "targetWords" in data:
         try:
             result["targetWords"] = max(0, int(data["targetWords"]))
@@ -735,7 +734,8 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "chapters"] and parts[3] == "rewrite":
             if store.chapter_by_id(parts[2]) is None:
                 raise ApiError(404, "not_found", "Chapter not found")
-            job = store.rewrite_chapter(parts[2], data.get("expectedUpdatedAt"))
+            run_config = _sanitize_run_config(data.get("config"))
+            job = store.rewrite_chapter(parts[2], data.get("expectedUpdatedAt"), config=run_config)
             return self._reply(
                 202,
                 {"job": job, "chapterNumber": job["chapter_number"], "deleted": False, "historyPreserved": True},

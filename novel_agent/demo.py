@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from . import server as srv
-from .config import Config
+from .config import Config, ConfigError, normalize_stages
 from .deepseek import DeepSeekClient
 from .envfile import load_env
 from .events import EventRepository
@@ -204,23 +204,29 @@ def _cmd_replay(args):
 def _cmd_record(args):
     load_env()  # DEEPSEEK_API_KEY comes from .env / the environment
     config = Config()
+    stages = (
+        [s.strip() for s in args.stages.split(",") if s.strip()]
+        if args.stages
+        else list(config.agent_stages or DEFAULT_STAGES)
+    )
+    # Recordings require a draft even when the override has no stage names.
+    stages = normalize_stages(stages) or ["chapter"]
     db_path = Path(args.db) if args.db else config.data_dir / "novel.sqlite3"
     store = Store(db_path)
     novel = store.get_novel(args.novel_id)
     if novel is None:
         store.close()
         sys.exit(f"novel not found: {args.novel_id}")
-    stages = (
-        [s.strip() for s in args.stages.split(",") if s.strip()]
-        if args.stages
-        else list(config.agent_stages or DEFAULT_STAGES)
-    )
-    if "chapter" not in stages:
-        stages = list(stages) + ["chapter"]
-
-    job, _ = store.create_job(novel["id"], args.chapter)
-    store.set_job_config(job["id"], {"stages": stages, "targetWords": 0, "autoExportTxt": False})
-    job_row = store.get_job(job["id"])
+    try:
+        job_row, created = store.create_job(
+            novel["id"], args.chapter,
+            config={"stages": stages, "targetWords": 0, "autoExportTxt": False},
+        )
+        if not created:
+            sys.exit("chapter already has a writing job")
+    except BaseException:
+        store.close()
+        raise
 
     captured = []
     sync = DeepSeekClient(config)
@@ -290,7 +296,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         args.func(args)
-    except ReplayError as exc:
+    except (ReplayError, ConfigError) as exc:
         parser.exit(2, f"error: {exc}\n")
 
 

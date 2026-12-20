@@ -3,6 +3,7 @@ import logging
 import time
 from pathlib import Path
 
+from .config import ConfigError, checked_job_config, normalize_stages
 from .deepseek import (
     DeepSeekError,
     parse_output,
@@ -154,6 +155,12 @@ class NovelService:
 
     def _begin(self, job):
         leased = self.store.start_execution(job, self.config.job_timeout)
+        try:
+            leased["_run_config"] = self._run_config(leased)
+        except ConfigError as exc:
+            # A pre-upgrade plan cannot be fixed by retrying the same input.
+            self.store.fail_job(leased, str(exc), max_attempts=0)
+            return None
         chapter = self.store.chapter(leased["novel_id"], leased["chapter_number"])
         leased["_draft"] = self.store._draft_id(chapter["id"])
         self._event_job = leased
@@ -162,6 +169,8 @@ class NovelService:
 
     def process(self, job):
         job = self._begin(job)
+        if job is None:
+            return False
         novel, recent, bible, skill = self.context(job['novel_id'], job['chapter_number'])
         job['_bible_version'] = novel['story_bible_version']
         self.store.set_generation_status(job, 'PLANNING')
@@ -169,7 +178,7 @@ class NovelService:
             self.store.cancel_job(job["id"], expected=job)
             return False
 
-        run_config = self._run_config(job)
+        run_config = job["_run_config"]
         stages = run_config['stages']
         if stages:
             return AgentPipeline(self).run(
@@ -180,21 +189,8 @@ class NovelService:
 
     def _run_config(self, job):
         """Resolve the per-run generation config from the job, else the env default."""
-        cfg = {}
-        raw = job.get('config') or ''
-        if raw:
-            try:
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-            except (TypeError, ValueError):
-                parsed = {}
-            if isinstance(parsed, dict):
-                cfg = parsed
-        stages = cfg.get('stages')
-        if stages is None:
-            stages = list(self.config.agent_stages or [])
-        stages = [s for s in stages if s in ('outline', 'chapter', 'polish')]
-        if stages and 'chapter' not in stages:
-            stages = ['chapter']  # a draft stage is mandatory
+        cfg = checked_job_config(job.get("config"))
+        stages = cfg["stages"] if "stages" in cfg else normalize_stages(self.config.agent_stages)
         try:
             target_words = int(cfg.get('targetWords') or 0)
         except (TypeError, ValueError):
@@ -252,6 +248,8 @@ class NovelService:
         if self.async_client is None:
             raise RuntimeError("NovelService is not configured with an async client")
         job = self._begin(job)
+        if job is None:
+            return False
         nid, number = job["novel_id"], job["chapter_number"]
         novel, recent, bible, skill = self.context(nid, number)
         job["_bible_version"] = novel["story_bible_version"]
@@ -261,7 +259,7 @@ class NovelService:
             self.store.cancel_job(job["id"], expected=job)
             self._emit(nid, None, "chapter.status", {"chapter": number, "status": "CANCELLED"})
             return False
-        run_config = self._run_config(job)
+        run_config = job["_run_config"]
         stages = run_config["stages"]
         if stages:
             return await AgentPipeline(self).run_async(
