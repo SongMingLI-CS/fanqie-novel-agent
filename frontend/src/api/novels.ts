@@ -15,7 +15,9 @@ import type {
 
 export type GenerationConfig = { stages?: string[]; targetWords?: number; autoExportTxt?: boolean }
 type ExportFormat = 'txt' | 'md' | 'json' | 'docx'
-type ExportReceipt = { path: string; status: string; idempotent: boolean; downloadUrl: string }
+export type ExportChoice = { exportId: string; format: ExportFormat }
+type ExportReceipt = { exportId: string; status: string; idempotent: boolean; downloadUrl: string }
+type ExportList = { chapterId: string; novelId: string; chapterNumber: number; updatedAt: string; receipts: ExportChoice[] }
 
 async function saveFile(downloadUrl: string, filename: string) {
   const blob = await api.download(downloadUrl)
@@ -91,9 +93,23 @@ export const chaptersApi = {
       expectedUpdatedAt: chapter.updated_at,
       format,
     })
+    if (!receipt.exportId || receipt.downloadUrl !== `/api/exports/${receipt.exportId}/download`) {
+      throw new Error('下载链接与导出记录不一致，请重新导出')
+    }
     await saveFile(receipt.downloadUrl, `chapter-${chapter.number}-${chapter.id}.${format}`)
+    return { exportId: receipt.exportId, format }
   },
-  publish: (chapter: Chapter, body: { platform: string; operator: string; externalUrl?: string; notes?: string; publishedAt: string }) =>
+  exportChoices: async (chapter: Pick<Chapter, 'id' | 'novel_id' | 'number' | 'updated_at'>, signal: AbortSignal) => {
+    const result = await api.get<ExportList>(`/chapters/${encodeURIComponent(chapter.id)}/exports`, signal)
+    if (!chapter.updated_at || result?.chapterId !== chapter.id || result.novelId !== chapter.novel_id
+      || result.chapterNumber !== chapter.number || result.updatedAt !== chapter.updated_at
+      || !Array.isArray(result.receipts) || result.receipts.some((item) => !item || typeof item.exportId !== 'string'
+        || !/^[a-zA-Z0-9_-]+$/.test(item.exportId) || !['txt', 'md', 'json', 'docx'].includes(item.format))) {
+      throw new Error('章节或导出记录已变化，请刷新后重新确认')
+    }
+    return result.receipts
+  },
+  publish: (chapter: Chapter, body: { exportId: string; platform: string; operator: string; externalUrl?: string; notes?: string; publishedAt: string }) =>
     api.post<Chapter>(`/chapters/${encodeURIComponent(chapter.id)}/publish`, {
       novelId: chapter.novel_id,
       chapterNumber: chapter.number,

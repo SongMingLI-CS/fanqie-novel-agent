@@ -16,7 +16,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { PublishDialog } from './PublishDialog'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { chaptersApi, novelsApi } from '@/api/novels'
 import { ForeshadowingRepairActions } from './ForeshadowingRepairActions'
@@ -127,35 +127,6 @@ function ChapterEditor({ chapter, onSaved, onError, onDirty, locked }: {
     <div className="editor-footer"><div className="flex items-center gap-3"><span>{chars.toLocaleString()} 字</span><span>·</span><span>{Math.max(1, Math.ceil(chars / 450))} 分钟阅读</span>{buffer.conflict && <Badge variant="outline" className="border-amber-500/50 text-amber-700">服务器版本已更新，当前编辑未覆盖</Badge>}</div><div className="flex items-center gap-2"><Button size="sm" variant="outline" onClick={buffer.reset} disabled={!buffer.dirty || saving}>撤销编辑</Button><Button size="sm" onClick={() => void save()} disabled={!buffer.dirty || saving || readOnly}><Save />{saving ? '保存中…' : '保存正文'}</Button></div></div>
     <AlertDialog open={overwriteOpen} onOpenChange={setOverwriteOpen}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>服务器版本已经更新</AlertDialogTitle><AlertDialogDescription>当前正文仍保留在本地草稿中。确认后会用这份草稿覆盖服务器上的新版本。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>继续检查</AlertDialogCancel><AlertDialogAction disabled={saving} onClick={(event) => { event.preventDefault(); setOverwriteOpen(false); void save(true) }}>确认覆盖并保存</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </div>
-}
-
-function PublishDialog({ chapter, open, onOpenChange, onPublished, onError }: {
-  chapter: Chapter; open: boolean; onOpenChange: (open: boolean) => void; onPublished: () => void; onError: (error: unknown) => void
-}) {
-  const { novel } = useWorkspace()
-  const [platform, setPlatform] = useState('番茄小说')
-  const [operator, setOperator] = useState('')
-  const [externalUrl, setExternalUrl] = useState('')
-  const [notes, setNotes] = useState('')
-  const [saving, setSaving] = useState(false)
-  async function submit() {
-    if (!operator.trim()) return
-    setSaving(true)
-    try {
-      await chaptersApi.publish(chapter, { platform, operator: operator.trim(), externalUrl: externalUrl.trim() || undefined, notes: notes.trim() || undefined, publishedAt: new Date().toISOString() })
-      toast.success('人工发布记录已确认')
-      onOpenChange(false)
-      onPublished()
-    } catch (error) { onError(error) } finally { setSaving(false) }
-  }
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent>
-    <DialogHeader><DialogTitle>确认人工发布</DialogTitle><DialogDescription>服务端不会自动发布到平台。此操作会记录《{novel?.title}》第 {chapter.number} 章已由人工发布。</DialogDescription></DialogHeader>
-    <label className="grid gap-1.5 text-sm">发布平台<Input value={platform} onChange={(event) => setPlatform(event.target.value)} /></label>
-    <label className="grid gap-1.5 text-sm">操作人<Input value={operator} onChange={(event) => setOperator(event.target.value)} placeholder="填写实际操作人" /></label>
-    <label className="grid gap-1.5 text-sm">发布链接（可选）<Input value={externalUrl} onChange={(event) => setExternalUrl(event.target.value)} /></label>
-    <label className="grid gap-1.5 text-sm">备注（可选）<Input value={notes} onChange={(event) => setNotes(event.target.value)} /></label>
-    <DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)}>取消</Button><Button onClick={() => void submit()} disabled={saving || !operator.trim()}>{saving ? '提交中…' : '确认已人工发布'}</Button></DialogFooter>
-  </DialogContent></Dialog>
 }
 
 function StageInspector({ chapter, onChapterUpdated }: { chapter: Chapter | null; onChapterUpdated: (chapter: Chapter) => void }) {
@@ -364,7 +335,7 @@ export function WriterPage() {
 function ActionDialogs({ chapter, blocked, refresh }: {
   chapter: Chapter; blocked: boolean; refresh: () => void
 }) {
-  const { notifyError } = useWorkspace()
+  const { notifyError, novel } = useWorkspace()
   const [action, setAction] = useState<'rewrite' | null>(null)
   const [publishOpen, setPublishOpen] = useState(false)
   const current = Boolean(chapter.review?.passed && !chapter.review.blockingIssues?.length)
@@ -395,6 +366,7 @@ function ActionDialogs({ chapter, blocked, refresh }: {
       <TooltipProvider><Tooltip><TooltipTrigger asChild><span><Button size="icon-sm" variant="ghost" disabled={blocked || busy || rewriteBlocked} aria-label="覆盖重写章节" onClick={() => setAction('rewrite')}><RotateCcw /></Button></span></TooltipTrigger>{rewriteReason && <TooltipContent>{rewriteReason}</TooltipContent>}</Tooltip></TooltipProvider>
     </div>
     <AlertDialog open={action === 'rewrite'} onOpenChange={(open) => { if (!open) setAction(null) }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>覆盖重写第 {chapter.number} 章？</AlertDialogTitle><AlertDialogDescription>生成期间保留原正文。新稿写入后，可从版本历史中查看和恢复旧稿。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>保留当前章节</AlertDialogCancel><AlertDialogAction disabled={busy} onClick={(event) => { event.preventDefault(); void act(() => chaptersApi.rewrite(chapter), '已提交覆盖重写任务').then(() => setAction(null)) }}>确认覆盖重写</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
-    <PublishDialog chapter={chapter} open={publishOpen} onOpenChange={setPublishOpen} onPublished={refresh} onError={notifyError} />
+    {publishOpen && !blocked && chapter.status === 'EXPORTED' && novel?.id === chapter.novel_id &&
+      <PublishDialog chapter={chapter} title={novel.title} onClose={() => setPublishOpen(false)} onPublished={refresh} onError={notifyError} />}
   </>
 }

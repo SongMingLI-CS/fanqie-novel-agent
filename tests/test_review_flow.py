@@ -337,6 +337,58 @@ class ReviewFlowHttpTests(unittest.TestCase):
         self.assertEqual(self.store.chapter_by_id(ch["id"])["content"], ch["content"])
         self._post(base + "/export", {"novelId": self.novel["id"], "chapterNumber": 1})
 
+    def test_choose_an_older_export_of_the_same_draft_after_reload(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        ids = {"novelId": self.novel["id"], "chapterNumber": 1}
+        self.assertEqual(self._get(base + "/exports")["receipts"], [])
+        self._post(base + "/approve")
+        txt = self._post(base + "/export", {**ids, "format": "txt"})
+        old_version = self._get(base)["updated_at"]
+        md = self._post(base + "/export", {**ids, "format": "md"})
+        again = self._post(base + "/export", {**ids, "format": "txt"})
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(again["exportId"], txt["exportId"])
+        current = self._get(base)["updated_at"]
+        self.assertEqual(self._get(base + "/exports"), {
+            **ids, "chapterId": ch["id"], "updatedAt": current, "receipts": [
+                {"format": "txt", "exportId": txt["exportId"]},
+                {"format": "md", "exportId": md["exportId"]},
+            ],
+        })
+        body = {**ids, "platform": "offline", "operator": "fixture", "exportId": txt["exportId"],
+                "expectedUpdatedAt": current, "publishedAt": "2026-01-01T00:00:00Z"}
+        for invalid in (None, "", " ", 1):
+            self.assertEqual(self._status_code("POST", base + "/publish", {**body, "exportId": invalid}), 400)
+        self.assertEqual(self._status_code("POST", base + "/publish", {**body, "expectedUpdatedAt": old_version}), 409)
+        result = self._post(base + "/publish", body)
+        self.assertEqual(result["publish_record"]["exportId"], txt["exportId"])
+        self.assertEqual(result["publish_record"]["fileSha256"], self.store.export_receipt(txt["exportId"])["sha256"])
+        self.assertEqual(self._post(base + "/manual-publish", body)["publish_record"], result["publish_record"])
+        self.assertEqual(self._get(base + "/exports")["receipts"], [])
+
+    def test_export_choices_exclude_damaged_superseded_and_old_draft_files(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        ids = {"novelId": self.novel["id"], "chapterNumber": 1}
+        self._post(base + "/approve")
+        txt = self._post(base + "/export", {**ids, "format": "txt"})
+        md = self._post(base + "/export", {**ids, "format": "md"})
+        Path(txt["path"]).write_bytes(b"modified")
+        self.assertEqual(self._get(base + "/exports")["receipts"], [{"format": "md", "exportId": md["exportId"]}])
+        body = {**ids, "operator": "fixture", "platform": "manual", "exportId": txt["exportId"]}
+        self.assertEqual(self._status_code("POST", base + "/publish", body), 409)
+        replacement = self._post(base + "/export", {**ids, "format": "txt"})
+        self.assertNotEqual(txt["exportId"], replacement["exportId"])
+        self.assertEqual(self._get(base + "/exports")["receipts"][0]["exportId"], replacement["exportId"])
+        self._patch(base, {"content": "第二稿正文。\n\n第二段内容。"})
+        self.assertEqual(self._get(base + "/exports")["receipts"], [])
+        self.assertTrue(self._post(base + "/review")["passed"])
+        self._post(base + "/approve")
+        fresh = self._post(base + "/export", {**ids, "format": "txt"})
+        self.assertEqual(self._get(base + "/exports")["receipts"], [{"format": "txt", "exportId": fresh["exportId"]}])
+        self.assertEqual(self._status_code("POST", base + "/publish", {**body, "exportId": md["exportId"]}), 409)
+
     def test_identical_confirmation_retry_reuses_result_after_a_lost_reply(self):
         ch = self._generate()
         base = "/api/chapters/" + ch["id"]

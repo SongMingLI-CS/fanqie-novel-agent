@@ -648,6 +648,7 @@ function chapterActions(c){
   return acts.join("");
 }
 function renderReader(){
+  closeStalePublication();
   const box=$("reader");
   const c=chapterOf(state.selected);
   if(!c){
@@ -838,6 +839,7 @@ async function exportChapter(cid,nid,number,fmt){
   try{
     const x=await api("/api/chapters/"+cid+"/export",{method:"POST",body:JSON.stringify({novelId:nid,chapterNumber:number,format:fmt,expectedUpdatedAt:chapterOf(cid)?.updated_at})});
     try{
+      if(!x.exportId||x.downloadUrl!=="/api/exports/"+x.exportId+"/download")throw new Error("下载链接与导出记录不一致，请重新导出");
       await downloadReceipt(x,"chapter-"+number+"-"+cid+"."+fmt);
       toast("已请求下载 "+fmt.toUpperCase(),"ok");
     }finally{await refresh(true);}
@@ -862,29 +864,89 @@ async function submitEdit(cid,expectedUpdatedAt){
     closeModal();await refresh(true);
   }catch(e){errToast(e,"保存失败：");}
 }
-function openPublish(cid,nid,number){
+let publication=null;
+function closeStalePublication(){
+  if(publication&&!publication.current()){
+    closeModal();
+    toast("章节已变化，请重新核对实际发布的文件","warn");
+  }
+}
+async function openPublish(cid,nid,number){
   const expectedUpdatedAt=chapterOf(cid)?.updated_at;
+  function current(){
+    const c=chapterOf(cid);
+    return !!expectedUpdatedAt&&state.novel?.id===nid&&state.selected===cid&&c?.novel_id===nid&&
+      c.id===cid&&c.number===number&&c.status==="EXPORTED"&&c.updated_at===expectedUpdatedAt;
+  }
+  if(!current())return toast("请刷新后重新打开本章","warn");
+  const ctx={cid,nid,number,expectedUpdatedAt,current,ids:new Set(),saving:false};
   openModal("🚀 人工发布确认（第 "+number+" 章）",
     '<p style="margin:0 0 12px;font-size:13.5px;color:var(--muted)">请先在目标平台（番茄小说等）手动上传本章导出稿，发布成功后再回来确认。</p>'+
+    '<label class="f">实际发布的导出文件<select id="pExport" disabled><option value="">正在核对导出记录…</option></select></label>'+
     '<label class="f">发布平台（必填）<input type="text" id="pPlatform" placeholder="例如：番茄小说"></label>'+
     '<label class="f">操作人（必填）<input type="text" id="pOperator" value="local-user"></label>'+
     '<label class="f">外部链接（可选）<input type="text" id="pUrl" placeholder="https://…"></label>'+
     '<label class="f">备注（可选）<input type="text" id="pNotes"></label>',
-    [{label:"确认已发布",primary:true,fn:function(){submitPublish(cid,nid,number,expectedUpdatedAt);}},
+    [{label:"确认已发布",primary:true,fn:function(){submitPublish(ctx);}},
      {label:"取消",primary:false,fn:closeModal}]);
+  publication=ctx;
+  const select=$("pExport");
+  const submit=$("modalFoot").querySelector("button.primary");
+  submit.disabled=true;
+  try{
+    const list=await api("/api/chapters/"+encodeURIComponent(cid)+"/exports");
+    if(publication!==ctx)return;
+    if(!current()||list?.chapterId!==cid||list.novelId!==nid||list.chapterNumber!==number||
+      list.updatedAt!==expectedUpdatedAt||!Array.isArray(list.receipts)||list.receipts.some(function(item){
+        return !item||typeof item.exportId!=="string"||!/^[a-zA-Z0-9_-]+$/.test(item.exportId)||!["txt","md","json","docx"].includes(item.format);
+      }))throw new Error("章节或导出记录已变化，请刷新后重新确认");
+    if(!list.receipts.length)throw new Error("当前稿件没有可核验的文件，请重新导出并核对实际发布版本");
+    select.replaceChildren();
+    if(list.receipts.length>1)select.add(new Option("请选择实际上传的格式",""));
+    list.receipts.forEach(function(item){
+      ctx.ids.add(item.exportId);
+      select.add(new Option(item.format.toUpperCase()+" · "+item.exportId.slice(0,8),item.exportId));
+    });
+    select.disabled=false;
+    select.onchange=function(){submit.disabled=ctx.saving||!ctx.ids.has(select.value);};
+    select.onchange();
+  }catch(e){
+    if(publication!==ctx)return;
+    select.replaceChildren(new Option("请刷新后重新核对文件",""));
+    errToast(e,"导出记录不可用，");
+  }
 }
-async function submitPublish(cid,nid,number,expectedUpdatedAt){
+async function submitPublish(ctx){
+  if(!ctx||ctx!==publication||ctx.saving)return;
+  if(!ctx.current())return closeStalePublication();
+  const {cid,nid,number,expectedUpdatedAt}=ctx;
+  const exportId=$("pExport").value;
+  if(!ctx.ids.has(exportId))return toast("请选择实际上传的导出文件","warn");
   const platform=$("pPlatform").value.trim();
   const operator=$("pOperator").value.trim();
   if(!platform||!operator)return toast("平台与操作人必填","warn");
-  const body={expectedUpdatedAt,novelId:nid,chapterNumber:number,platform:platform,operator:operator,publishedAt:new Date().toISOString()};
+  const body={exportId,expectedUpdatedAt,novelId:nid,chapterNumber:number,platform,operator};
   if($("pUrl").value.trim())body.externalUrl=$("pUrl").value.trim();
   if($("pNotes").value.trim())body.notes=$("pNotes").value.trim();
+  const intent=JSON.stringify(body);
+  if(ctx.intent!==intent){ctx.intent=intent;ctx.publishedAt=new Date().toISOString();}
+  body.publishedAt=ctx.publishedAt;
+  ctx.saving=true;
+  $("modalFoot").querySelector("button.primary").disabled=true;
+  $("pExport").disabled=true;
   try{
     await api("/api/chapters/"+cid+"/publish",{method:"POST",body:JSON.stringify(body)});
+    if(publication!==ctx)return;
     toast("已确认第 "+number+" 章发布完成","ok");
     closeModal();await refresh(true);
-  }catch(e){errToast(e,"发布确认失败：");}
+  }catch(e){if(publication===ctx)errToast(e,"发布确认失败：");}
+  finally{
+    if(publication===ctx){
+      ctx.saving=false;
+      $("pExport").disabled=false;
+      $("pExport").onchange();
+    }
+  }
 }
 /* ---------------- draft history & run replay ---------------- */
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
@@ -1183,6 +1245,7 @@ async function startReplay(){
 }
 /* ---------------- modal ---------------- */
 function openModal(title,body,footBtns){
+  publication=null;
   const t=$("modalTitle");
   t.innerHTML=esc(title)+'<span class="spacer"></span><button class="btn ghost sm" id="modalClose">✕</button>';
   $("modalClose").onclick=closeModal;
@@ -1199,7 +1262,7 @@ function openModal(title,body,footBtns){
   const first=$("modalBody").querySelector("input,textarea");
   if(first)first.focus();
 }
-function closeModal(){$("modal").hidden=true;}
+function closeModal(){publication=null;$("modal").hidden=true;}
 /* ---------------- refresh & polling ---------------- */
 let refreshNumber=0;
 let requestedBook="";
@@ -1263,6 +1326,7 @@ async function refresh(manual){
       state.detail={id:"",chapter:null};
       if(state.selected)state.selected=null;
     }
+    closeStalePublication();
     setConn(true);
     ensureEventStream();
     const sig=signature();

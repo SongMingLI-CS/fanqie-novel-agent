@@ -519,6 +519,8 @@ class Handler(BaseHTTPRequestHandler):
             if chapter is None:
                 raise ApiError(404, "not_found", "Chapter not found")
             return self._reply(200, _public_chapter(chapter))
+        if len(parts) == 4 and parts[:2] == ["api", "chapters"] and parts[3] == "exports":
+            return self._chapter_exports(parts[2])
         # Ops observability (auth-protected like the rest of /api/*).
         if parts[:2] == ["api", "ops"] and parts[2:] == ["metrics"]:
             return self._reply(200, store.metrics())
@@ -665,6 +667,10 @@ class Handler(BaseHTTPRequestHandler):
             operator = str(data.get("operator", "")).strip()
             if not platform or not operator:
                 raise ApiError(400, "invalid_request", "platform_and_operator_required")
+            # Omission is the compatibility path. An explicit null must not
+            # silently select another file when the caller lost its receipt.
+            if "exportId" in data and (not isinstance(data["exportId"], str) or not data["exportId"].strip()):
+                raise ApiError(400, "invalid_request", "export_id_required")
             nid = str(data.get("novelId", ""))
             try:
                 number = int(data.get("chapterNumber"))
@@ -924,6 +930,32 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(stream, self.wfile, 65536)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+    def _chapter_exports(self, cid):
+        """List only verified files for this draft on demand, never on directory polls."""
+        chapter = store.chapter_by_id(cid)
+        if not chapter:
+            raise ApiError(404, "not_found", "Chapter not found")
+        receipts = []
+        if chapter["status"] == "EXPORTED":
+            for fmt in EXPORT_FORMATS:
+                job = store.export_job(chapter, fmt)
+                if not job or job["status"] != "SUCCEEDED" or not store.current_receipt(chapter, job["id"]):
+                    continue
+                try:
+                    stream = self._verified_file(job["id"])
+                except OSError:
+                    continue
+                if stream is not None:
+                    stream.close()
+                    receipts.append({"exportId": job["id"], "format": fmt})
+            latest = store.chapter_by_id(cid)
+            if not latest or latest["updated_at"] != chapter["updated_at"]:
+                raise ApiError(409, "conflict", "chapter_changed_since_load")
+        return self._reply(200, {
+            "chapterId": cid, "novelId": chapter["novel_id"], "chapterNumber": chapter["number"],
+            "updatedAt": chapter["updated_at"], "receipts": receipts,
+        })
 
     def _export_chapter(self, cid, data):
         nid = str(data.get("novelId", ""))
