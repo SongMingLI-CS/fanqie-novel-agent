@@ -9,6 +9,7 @@ type UseNovelEventsOptions = {
   novelId: string | null
   token: string
   onEvent: (event: NovelEvent) => void
+  onReset?: (novelId: string) => void
   onConnectionChange?: (state: EventConnection, error?: ApiError) => void
   fetchImpl?: typeof fetch
 }
@@ -34,12 +35,15 @@ export function useNovelEvents({
   novelId,
   token,
   onEvent,
+  onReset,
   onConnectionChange,
   fetchImpl = defaultFetch,
 }: UseNovelEventsOptions): void {
   const onEventRef = useRef(onEvent)
   const onStateRef = useRef(onConnectionChange)
-  const cursors = useRef(new Map<string, number>())
+  const onResetRef = useRef(onReset)
+  const cursors = useRef(new Map<string, { id: number; at?: string }>())
+  useEffect(() => { onResetRef.current = onReset }, [onReset])
   useEffect(() => { cursors.current.clear() }, [token])
 
   useEffect(() => { onEventRef.current = onEvent }, [onEvent])
@@ -63,12 +67,14 @@ export function useNovelEvents({
     const connect = async () => {
       while (!signal.aborted) {
         setState(currentState === 'connecting' ? 'connecting' : 'retrying')
-        const cursor = cursors.current.get(novelId) ?? 0
+        const cursor = cursors.current.get(novelId)
+        const params = new URLSearchParams({ novel_id: novelId, since: String(cursor?.id ?? 0), tail: '100' })
+        if (cursor?.at) params.set('since_at', cursor.at)
         try {
           const headers = new Headers({ Accept: 'text/event-stream' })
           if (token) headers.set('Authorization', `Bearer ${token}`)
           const response = await fetchImpl(
-            `/api/events?novel_id=${encodeURIComponent(novelId)}&since=${cursor}`,
+            `/api/events?${params}`,
             { headers, signal, mode: 'same-origin', redirect: 'error', cache: 'no-store' },
           )
           if (signal.aborted) return
@@ -81,6 +87,16 @@ export function useNovelEvents({
             })
           }
           if (!response.body) throw new ApiError('SSE 响应没有可读取的数据流')
+          const reset = response.headers?.get('X-Event-Reset')
+          if (reset != null) {
+            const id = Number(reset)
+            if (!Number.isSafeInteger(id) || id < 0 || !reset.trim()) {
+              await response.body.cancel()
+              throw new ApiError('无法核实事件恢复位置')
+            }
+            cursors.current.set(novelId, { id })
+            onResetRef.current?.(novelId)
+          }
           setState('connected')
           retryMs = 1000
           const reader = response.body.getReader()
@@ -91,10 +107,10 @@ export function useNovelEvents({
             if (signal.aborted || done) break
             const decoded = textDecoder.decode(value, { stream: true })
             for (const event of sseDecoder.push(decoded)) {
-              const last = cursors.current.get(novelId) ?? 0
+              const last = cursors.current.get(novelId)?.id ?? 0
               if (event.novel_id !== undefined && event.novel_id !== novelId) continue
               if (event.id <= last) continue
-              cursors.current.set(novelId, event.id)
+              cursors.current.set(novelId, { id: event.id, at: event.created_at })
               onEventRef.current(event)
             }
           }

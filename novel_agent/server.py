@@ -320,16 +320,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- server-sent events --------------------------------------------------
 
-    def _stream_events(self, novel_id, since):
-        """Hold one long-lived ``text/event-stream`` connection open.
-
-        The worker (a separate process) writes progress into the ``events``
-        table; this endpoint polls rows ``id > since`` and flushes them as SSE
-        frames, so the browser keeps one connection and never misses a frame
-        even across a reconnect (it just resumes from the last ``id`` it saw).
-        """
+    def _stream_events(self, novel_id, since, *, since_at=None, tail=None):
+        """Resume retained events or instruct the client to refresh its snapshot."""
+        repo = EventRepository(store)
+        cursor, reset = repo.stream_cursor(novel_id, since, since_at=since_at, tail=tail)
         try:
             self.send_response(200)
+            if reset:
+                self.send_header("X-Event-Reset", str(cursor))
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
@@ -338,11 +336,6 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
         self._resp_status = 200
-        repo = EventRepository(store)
-        try:
-            cursor = int(since or 0)
-        except (TypeError, ValueError):
-            cursor = 0
         last_beat = time.monotonic()
         idle_wait = 0.2
         try:
@@ -387,7 +380,9 @@ class Handler(BaseHTTPRequestHandler):
                         self._error(400, "invalid_request", "novel_id_required")
                         return
                     return self._stream_events(
-                        novel_id, (query.get("since") or ["0"])[0]
+                        novel_id, (query.get("since") or ["0"])[0],
+                        since_at=(query.get("since_at") or [None])[0],
+                        tail=self._int_query("tail", 100, 1000) if "tail" in query else None,
                     )
                 return self._route_get(path.strip("/").split("/"))
             return self._serve_static(path)

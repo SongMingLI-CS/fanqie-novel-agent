@@ -31,6 +31,27 @@ describe('useNovelEvents', () => {
     unmount()
   })
 
+  it('resets a stale cursor before consuming new low IDs after a restore', async () => {
+    const frame = (id: number) =>
+      'data: ' + JSON.stringify({ id, novel_id: 'book', type: 'job.status', created_at: 'time+' + id }) + '\n\n'
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(new Response(frame(98)))
+      .mockResolvedValueOnce(new Response(frame(2) + frame(3), { headers: { 'X-Event-Reset': '2' } }))
+      .mockImplementation(() => new Promise(() => {}))
+    const order: string[] = []
+    const { unmount } = renderHook(() => useNovelEvents({
+      novelId: 'book', token: '', fetchImpl,
+      onEvent: (event) => order.push('event:' + event.id),
+      onReset: (id) => order.push('reset:' + id),
+    }))
+    try {
+      await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2), { timeout: 3000 })
+      expect(fetchImpl.mock.calls[0][0]).toContain('tail=100')
+      expect(fetchImpl.mock.calls[1][0]).toContain('since_at=time%2B98')
+      expect(order).toEqual(['event:98', 'reset:book', 'event:3'])
+    } finally { unmount() }
+  })
+
   it('resumes after the last event for this book and skips duplicate or foreign frames', async () => {
     const frame = (id: number, novel_id: string) =>
       'data: ' + JSON.stringify({ id, novel_id, type: 'job.status', payload: {} }) + '\n\n'

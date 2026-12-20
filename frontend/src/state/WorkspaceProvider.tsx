@@ -223,6 +223,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     novelId: snapshot.novel?.id ?? null,
     token,
     onEvent: handleEvent,
+    onReset: (id) => {
+      if (id !== selectedNovelRef.current) return
+      abandonRequest()
+      streamRef.current = null
+      setEvents([])
+      setLiveText(null)
+      setLiveChapter(null)
+      setReceivedChars(0)
+      void refresh({ quiet: true })
+    },
     onConnectionChange: (connection, streamError) => {
       setEventConnection(connection)
       if (streamError?.status === 401) {

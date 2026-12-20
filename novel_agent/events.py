@@ -4,8 +4,8 @@ The HTTP server and the worker are separate processes, so live progress
 (chapter saved, token deltas, agent stage changes) cannot travel over an
 in-memory channel. This repository appends structured events to the ``events``
 table whose auto-increment ``id`` is a strict cursor: an SSE subscriber asks for
-``id > since`` and is always able to resume after a disconnect without missing a
-frame. Writing uses the Store's per-thread connection and explicit
+``id > since``. Resume requires a retained cursor for this novel. After pruning
+or recovery the client may need a fresh snapshot. Writes use explicit
 ``BEGIN IMMEDIATE`` transactions, exactly like every other DAO in this project.
 
 Event types used by the worker and consumed by the web console:
@@ -75,6 +75,36 @@ class EventRepository:
         except (TypeError, ValueError):
             event["payload"] = {}
         return event
+
+    def stream_cursor(self, novel_id, since=0, *, since_at=None, tail=None):
+        """Return (exclusive cursor, reset needed) before sending SSE headers.
+
+        IDs can have gaps for other novels. Never infer a loss from the gap
+        alone. A timestamp disambiguates reused IDs after a workspace restore.
+        """
+        try:
+            cursor = int(since or 0)
+        except (TypeError, ValueError):
+            cursor = -1
+        if cursor == 0:
+            if tail is None:
+                return 0, False
+            # LIMIT/OFFSET on the per-novel index bounds optional startup replay.
+            row = self.db.execute(
+                "SELECT id FROM events WHERE novel_id=? ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (novel_id, max(1, min(int(tail), 1000))),
+            ).fetchone()
+            return (row[0] if row else 0), False
+        if 0 < cursor <= 2 ** 53 - 1:
+            row = self.db.execute(
+                "SELECT created_at FROM events WHERE novel_id=? AND id=?", (novel_id, cursor)
+            ).fetchone()
+            if row and (not since_at or since_at == row[0]):
+                return cursor, False
+        latest = self.db.execute(
+            "SELECT max(id) FROM events WHERE novel_id=?", (novel_id,)
+        ).fetchone()[0]
+        return latest or 0, True
 
     def read_since(self, novel_id, since=0, limit=200):
         """Return events for ``novel_id`` with ``id > since``, oldest first."""

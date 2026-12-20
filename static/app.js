@@ -161,7 +161,7 @@ const state={
   sig:"",active:false,busy:false,bibleDirty:false,selected:null,
   streaming:{active:false,chapter:0,chars:0},
   reveal:{chapter:0,full:null,shown:0},revealTimer:null,
-  ev:{novelId:"",since:0,ctrl:null},refreshPending:false,
+  ev:{novelId:"",since:0,sinceAt:"",ctrl:null},refreshPending:false,
   detail:{id:"",chapter:null},searchHits:null,searchToken:0,
   /* Declared here (instead of appearing on first assignment) so the UI state
      shape is self-documenting and never reads an undeclared key. */
@@ -254,9 +254,23 @@ function ensureEventStream(){
   state.ev.ctrl=ctrl;
   (async function(){
     try{
-      const url="/api/events?novel_id="+encodeURIComponent(nid)+"&since="+(state.ev.since||0);
+      const url="/api/events?novel_id="+encodeURIComponent(nid)+"&since="+(state.ev.since||0)
+        +"&tail=100&since_at="+encodeURIComponent(state.ev.sinceAt||"");
       const resp=await fetch(url,{headers:eventAuthHeaders(),signal:ctrl.signal,mode:"same-origin",redirect:"error",cache:"no-store"});
       if(!resp.ok||!resp.body)throw new Error("events HTTP "+resp.status);
+      if(ctrl.signal.aborted||state.ev.ctrl!==ctrl||state.novel?.id!==nid)return;
+      const reset=resp.headers.get("X-Event-Reset");
+      if(reset!==null){
+        const cursor=Number(reset);
+        if(!reset.trim()||!Number.isSafeInteger(cursor)||cursor<0){ctrl.abort();return;}
+        state.ev.since=cursor;
+        state.ev.sinceAt="";
+        stopRevealTicker();
+        state.streaming={active:false,chapter:0,chars:0};
+        state.reveal={chapter:0,full:null,shown:0};
+        state.detail={id:"",chapter:null};
+        scheduleRefresh();
+      }
       const reader=resp.body.getReader();
       const dec=new TextDecoder();
       let buf="";
@@ -290,6 +304,7 @@ function handleEvent(ev){
   if(!ev||!ev.id||ev.id<=state.ev.since||!state.novel)return;
   if(ev.novel_id&&ev.novel_id!==state.novel.id)return;
   state.ev.since=Math.max(state.ev.since||0,ev.id);
+  state.ev.sinceAt=typeof ev.created_at==="string"?ev.created_at:"";
   const p=ev.payload||{};
   if(ev.type==="llm.delta"||ev.type==="llm.text"){
     const id=JSON.stringify([p.chapter,p.job_id,p.generation,p.attempt]);
@@ -1194,6 +1209,7 @@ function clearBook(){
   if(searchTimer)clearTimeout(searchTimer);
   state.searchToken++;
   state.ev.since=0;
+  state.ev.sinceAt="";
   state.streaming={active:false,chapter:0,chars:0};
   state.reveal={chapter:0,full:null,shown:0};
   state.detail={id:"",chapter:null};

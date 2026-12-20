@@ -15,8 +15,12 @@ vi.mock('@/api/novels', () => ({
 }))
 import type { NovelEvent } from '@/types/api'
 let emit: (event: NovelEvent) => void
+let resetStream: (id: string) => void
 vi.mock('@/hooks/useNovelEvents', () => ({
-  useNovelEvents: (options: { onEvent: typeof emit }) => { emit = options.onEvent },
+  useNovelEvents: (options: { onEvent: typeof emit; onReset: typeof resetStream }) => {
+    emit = options.onEvent
+    resetStream = options.onReset
+  },
 }))
 
 describe('workspace ownership', () => {
@@ -64,6 +68,21 @@ describe('workspace ownership', () => {
     expect(result.current.receivedChars).toBe(0)
     expect(result.current.events).toHaveLength(0)
   })
+  it('discards old live previews and refreshes the selected book on a stream reset', async () => {
+    const { result } = renderHook(useWorkspace, { wrapper: WorkspaceProvider })
+    await waitFor(() => expect(result.current.novel?.id).toBe('a'))
+    act(() => emit({ id: 80, novel_id: 'a', type: 'llm.text', payload: { chapter: 2, text: '旧稿' } }))
+    act(() => resetStream('b'))
+    expect(result.current.liveText?.full).toBe('旧稿')
+    const calls = api.get.mock.calls.length
+    act(() => resetStream('a'))
+    expect(result.current.liveText).toBeNull()
+    expect(result.current.liveChapter).toBeNull()
+    expect(result.current.events).toEqual([])
+    await waitFor(() => expect(api.get.mock.calls.length).toBeGreaterThan(calls))
+    expect(result.current.novel?.id).toBe('a')
+  })
+
   it('scopes credentials to the tab and drops private state on rejected reconnect', async () => {
     localStorage.setItem('novelAuthToken', 'outdated-fixture')
     const { result } = renderHook(useWorkspace, { wrapper: WorkspaceProvider })

@@ -189,6 +189,40 @@ class SseEndpointTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_lost_event_cursor_resets_to_the_current_book_snapshot(self):
+        from urllib.parse import urlencode
+
+        repo = EventRepository(self.store)
+        nid = self.novel["id"]
+        old = repo.publish(nid, None, "llm.delta", {"text": "旧片段"})
+        current = repo.publish(nid, None, "chapter.ready")
+        self.store.db.execute("DELETE FROM events WHERE id=?", (old["id"],))
+        for case in ("pruned", "ahead", "restored", "oversized"):
+            cursor, at = {
+                "pruned": (old["id"], ""), "ahead": (current["id"] + 100, ""),
+                "restored": (current["id"], "different-before-restore"), "oversized": (10 ** 40, ""),
+            }[case]
+            query = urlencode({"novel_id": nid, "since": cursor, "since_at": at})
+            with urllib.request.urlopen(self.base + "/api/events?" + query, timeout=4) as response:
+                self.assertEqual(response.headers.get("X-Event-Reset"), str(current["id"]))
+                current = repo.publish(nid, None, "job.status")
+                line = response.readline()
+                self.assertTrue(line.startswith(b"data:"))
+                self.assertEqual(json.loads(line[5:])["id"], current["id"])
+
+    def test_initial_tail_is_opt_in_and_valid_resume_is_not_truncated(self):
+        from urllib.parse import urlencode
+
+        repo = EventRepository(self.store)
+        nid = self.novel["id"]
+        events = [repo.publish(nid, None, "job.status") for _ in range(5)]
+        for options, first in (({}, 0), ({"tail": 2}, 3), ({"since": events[0]["id"],
+                              "since_at": events[0]["created_at"], "tail": 2}, 1)):
+            query = urlencode({"novel_id": nid, **options})
+            with urllib.request.urlopen(self.base + "/api/events?" + query, timeout=4) as response:
+                self.assertIsNone(response.headers.get("X-Event-Reset"))
+                self.assertEqual(json.loads(response.readline()[5:])["id"], events[first]["id"])
+
     def test_events_endpoint_streams_frames_and_advances_cursor(self):
         repo = EventRepository(self.store)
         url = self.base + "/api/events?novel_id=" + self.novel["id"] + "&since=0"
