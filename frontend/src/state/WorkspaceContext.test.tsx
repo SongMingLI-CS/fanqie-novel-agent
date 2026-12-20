@@ -41,7 +41,10 @@ describe('workspace ownership', () => {
     act(() => result.current.selectChapter('a5000'))
     await act(() => result.current.refresh())
     expect(result.current.selectedChapterId).toBe('a5000')
-    expect(result.current.chapters.some((c) => c.id === 'a5000')).toBe(true)
+    const historic = result.current.chapters.find((c) => c.id === 'a5000')
+    expect(historic).toMatchObject({ id: 'a5000', novel_id: 'a', content_length: 2 })
+    expect(historic).not.toHaveProperty('content')
+    expect(historic).not.toHaveProperty('review')
   })
 
   it('counts batched fragments, resets on a rewrite and ignores old book events', async () => {

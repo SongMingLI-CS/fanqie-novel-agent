@@ -719,21 +719,24 @@ class Store:
         "created_at,updated_at"
     )
 
-    def chapter_summaries(self, nid, query=None, limit=None, offset=0):
+    def chapter_summaries(self, nid, query=None, limit=None, offset=0, *, directory=False):
         """Chapter list without the (potentially very large) prose bodies.
 
         The console polls this while a generation runs, so shipping every
         chapter's full text on each tick is wasteful once a novel grows to
-        hundreds of chapters. Each item keeps every non-body field plus a
-        ``content_length`` so the UI can still tell whether a body exists.
+        hundreds of chapters. The default response retains legacy metadata.
+        ``directory=True`` reads only navigation fields and character counts
+        without parsing unrelated review, event and story-state JSON.
 
         ``query`` runs a real server-side search (title / number / status / goal)
         instead of forcing the client to download the whole novel and filter it.
         When a ``limit`` is supplied without a query the *most recent* chapters
         are returned (oldest first), which is what a sidebar wants.
         """
+        columns = ("id,novel_id,number,title,status,updated_at"
+                   if directory else self._CHAPTER_SUMMARY_COLUMNS)
         sql = (
-            "SELECT " + self._CHAPTER_SUMMARY_COLUMNS +
+            "SELECT " + columns +
             ",length(content) AS content_length FROM chapters WHERE novel_id=?"
         )
         args = [nid]
@@ -751,6 +754,8 @@ class Store:
         rows = self.db.execute(sql, args).fetchall()
         if recent_window:
             rows = list(reversed(rows))
+        if directory:
+            return [dict(row) for row in rows]
         result = []
         for row in rows:
             item = self._hydrate_chapter(row)

@@ -488,6 +488,11 @@ class Handler(BaseHTTPRequestHandler):
                     limit = max(1, min(int(raw_limit), 5000))
                 except (TypeError, ValueError):
                     raise ApiError(400, "invalid_request", "limit_must_be_an_integer")
+            if light and (query.get("view") or [""])[0] == "directory":
+                # Fixed projection; keep older light-list clients on their existing schema.
+                return self._reply(200, store.chapter_summaries(
+                    parts[2], query=search, limit=limit or 500, directory=True,
+                ))
             if light or search or limit is not None:
                 return self._reply(200, [
                     _public_chapter(c)

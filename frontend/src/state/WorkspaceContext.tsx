@@ -1,12 +1,12 @@
 import { createContext, useContext } from 'react'
 import type { explainError } from '@/lib/errors'
-import type { AgentRun, Chapter, Job, Novel, NovelEvent, UsageRecord } from '@/types/api'
+import type { AgentRun, ChapterSummary, Job, Novel, NovelEvent, UsageRecord } from '@/types/api'
 import type { EventConnection } from '@/hooks/useNovelEvents'
 
 export type WorkspaceSnapshot = {
   novels: Novel[]
   novel: Novel | null
-  chapters: Chapter[]
+  chapters: ChapterSummary[]
   jobs: Job[]
   usage: UsageRecord[]
   run: AgentRun | null

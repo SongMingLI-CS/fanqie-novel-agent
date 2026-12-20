@@ -22,7 +22,7 @@ import { chaptersApi, novelsApi } from '@/api/novels'
 import { ForeshadowingRepairActions } from './ForeshadowingRepairActions'
 import { useDraftBuffer, type RestoredDraft } from '@/hooks/useDraftBuffer'
 import { useWorkspace } from '@/state/WorkspaceContext'
-import type { Chapter, NovelEvent, StageName } from '@/types/api'
+import type { Chapter, ChapterSummary, NovelEvent, StageName } from '@/types/api'
 
 const statusNames: Record<string, string> = {
   PENDING: '等待开始', PLANNING: '规划中', GENERATING: '正文生成中', REVIEWING: '审查中',
@@ -42,7 +42,7 @@ function StageDot({ state }: { state?: string }) {
 function ChapterRail({
   chapters, selectedId, onSelect, search, setSearch, onGenerate, busy,
 }: {
-  chapters: Chapter[]; selectedId: string | null; onSelect: (id: string) => void
+  chapters: ChapterSummary[]; selectedId: string | null; onSelect: (id: string) => void
   search: string; setSearch: (query: string) => void; onGenerate: () => void; busy: boolean
 }) {
   return <>
@@ -256,7 +256,7 @@ export function WriterPage() {
   const [stages, setStages] = useState<StageName[]>(['outline', 'chapter', 'polish'])
   const [chapterSheetOpen, setChapterSheetOpen] = useState(false)
   const [reloadVersion, setReloadVersion] = useState(0)
-  const [serverSearch, setServerSearch] = useState<{ novelId: string; query: string; chapters: Chapter[] } | null>(null)
+  const [serverSearch, setServerSearch] = useState<{ novelId: string; query: string; chapters: ChapterSummary[] } | null>(null)
   const activeJob = jobs.find((item) => item.status === 'RUNNING' || item.status === 'PENDING')
   const chapter = chapterState.id === selectedChapterId && chapterState.value?.novel_id === novelId ? chapterState.value : null
   const editing = Boolean(chapter && dirtyChapter === chapter.id)

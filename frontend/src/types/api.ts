@@ -64,6 +64,10 @@ export type Chapter = {
   updated_at: string
 }
 
+export type ChapterSummary = Pick<Chapter,
+  'id' | 'novel_id' | 'number' | 'title' | 'status' | 'updated_at' | 'content_length'
+>
+
 export type ForeshadowingRepairResult = {
   chapter: Chapter
   novel: Novel

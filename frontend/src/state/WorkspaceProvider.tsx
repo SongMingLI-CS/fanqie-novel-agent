@@ -151,7 +151,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             const older = await chaptersApi.get(wanted, signal)
             if (signal.aborted) return
             if (chapterRef.current === wanted && older.novel_id === novelId && older.id === wanted) {
-              visible = [{ ...older, content_length: older.content?.length, content: '' }, ...chapters]
+              const { id, novel_id, number, title, status, updated_at, content } = older
+              visible = [{
+                id, novel_id, number, title, status, updated_at,
+                content_length: older.content_length ?? Array.from(content ?? '').length,
+              }, ...chapters]
             } else if (chapterRef.current === wanted) selectChapter(null)
           } catch (error) {
             if (signal.aborted) return

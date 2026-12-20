@@ -3,6 +3,7 @@ import type {
   AgentRun,
   AuditEvent,
   Chapter,
+  ChapterSummary,
   DraftVersion,
   ForeshadowingRepairResult,
   Job,
@@ -35,11 +36,14 @@ export const novelsApi = {
     api.post<Novel>('/novels', body),
   chapters: (novelId: string, options: { light?: boolean; limit?: number; query?: string } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams()
-    if (options.light) params.set('light', '1')
+    if (options.light) {
+      params.set('light', '1')
+      params.set('view', 'directory')
+    }
     if (options.limit) params.set('limit', String(options.limit))
     if (options.query) params.set('q', options.query)
     const suffix = params.size ? `?${params.toString()}` : ''
-    return api.get<Chapter[]>(`/novels/${encodeURIComponent(novelId)}/chapters${suffix}`, signal)
+    return api.get<ChapterSummary[]>(`/novels/${encodeURIComponent(novelId)}/chapters${suffix}`, signal)
   },
   jobs: (novelId: string, signal?: AbortSignal) => api.get<Job[]>(`/novels/${encodeURIComponent(novelId)}/jobs`, signal),
   usage: (novelId: string, signal?: AbortSignal) => api.get<UsageRecord[]>(`/novels/${encodeURIComponent(novelId)}/usage`, signal),
@@ -100,7 +104,7 @@ export const chaptersApi = {
     const result = await api.get<{ versions: DraftVersion[] }>(`/chapters/${encodeURIComponent(chapterId)}/history`)
     return result.versions
   },
-  rollback: (chapter: Chapter, version: number) =>
+  rollback: (chapter: Pick<Chapter, 'id' | 'updated_at'>, version: number) =>
     api.post<Chapter>(`/chapters/${encodeURIComponent(chapter.id)}/rollback`, { version, expectedUpdatedAt: chapter.updated_at }),
 }
 

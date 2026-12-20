@@ -558,6 +558,43 @@ class ReviewFlowHttpTests(unittest.TestCase):
         self.assertEqual(light[0]["title"], full[0]["title"])
         self.assertEqual(light[0]["status"], full[0]["status"])
 
+    def test_directory_view_has_only_reader_navigation_fields(self):
+        first = self._generate(1, "单元测试正文" * 100, "山谷")
+        self._generate(2, "下一章内容。", "古塔")
+        base = "/api/novels/" + self.novel["id"] + "/chapters?light=1&view=directory"
+        data = self._get(base + "&limit=1")
+        self.assertEqual([item["number"] for item in data], [2])
+        hit = self._get(base + "&q=" + urllib.parse.quote("山谷"))
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(set(hit[0]), {
+            "id", "novel_id", "number", "title", "status", "updated_at", "content_length",
+        })
+        self.assertEqual(hit[0]["id"], first["id"])
+        self.assertEqual(hit[0]["content_length"], len(first["content"]))
+        self.assertEqual(hit[0]["updated_at"], first["updated_at"])
+        full = self._get("/api/chapters/" + first["id"])
+        self.assertEqual(full["content"], first["content"])
+        self.assertIn("review", full)
+
+    def test_directory_defaults_to_the_recent_500_and_keeps_old_light_clients(self):
+        nid = self.novel["id"]
+        with self.store.tx():
+            self.store.db.executemany(
+                "INSERT INTO chapters(id,novel_id,number,title,status,content,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                [(str(n), nid, n, f"章节{n}", "DRAFT_READY", "合成📖", "t", "t") for n in range(1, 502)],
+            )
+        base = f"/api/novels/{nid}/chapters?light=1"
+        directory = self._get(base + "&view=directory")
+        self.assertEqual([c["number"] for c in directory], list(range(2, 502)))
+        self.assertEqual(directory[0]["content_length"], 3)
+        earlier = self._get(base + "&view=directory&q=" + urllib.parse.quote("章节1"))
+        self.assertEqual(earlier[0]["number"], 1)
+        old = self._get(base)
+        self.assertEqual(len(old), 501)
+        self.assertEqual(old[0]["content"], "")
+        self.assertIn("review", old[0])
+
     def test_chapter_detail_endpoint_backs_the_light_list(self):
         chapter = self._generate()
         detail = self._get("/api/chapters/" + chapter["id"])
