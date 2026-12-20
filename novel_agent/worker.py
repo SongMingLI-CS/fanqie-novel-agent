@@ -110,7 +110,7 @@ def run_once(store, service):
     for up to ``NOVEL_JOB_TIMEOUT`` and then retry forever without ever
     advancing the attempt counter into a terminal ``FAILED`` state.
     """
-    job = store.claim_job(service.config.job_timeout)
+    job = store.claim_job(service.config.job_timeout, max_attempts=service.config.max_job_attempts)
     if job is None:
         return False
     try:
@@ -148,7 +148,7 @@ async def _run_claimed_stream(store, service, job):
 
 def run_once_stream(store, service):
     """The caller owns the injected service and client."""
-    job = store.claim_job(service.config.job_timeout)
+    job = store.claim_job(service.config.job_timeout, max_attempts=service.config.max_job_attempts)
     if job is None:
         return False
     return asyncio.run(_run_claimed_stream(store, service, job))
@@ -177,7 +177,7 @@ async def _serve_claim(store, config, job):
 def _process_one_stream(config, db_path, shared_store=None):
     store = shared_store if shared_store is not None else Store(db_path)
     try:
-        job = store.claim_job(config.job_timeout)
+        job = store.claim_job(config.job_timeout, max_attempts=config.max_job_attempts)
         if job is None:
             return False
         return asyncio.run(_serve_claim(store, config, job))

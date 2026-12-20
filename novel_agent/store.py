@@ -449,21 +449,53 @@ class Store:
             self.check_claim(job)
             changed = self.db.execute(
                 "UPDATE chapters SET status=?,updated_at=? WHERE novel_id=? AND number=? "
-                "AND status NOT IN ('PUBLISHED_MANUALLY','CANCELLED')",
-                (status, now(), job["novel_id"], job["chapter_number"]),
+                "AND status IN (?,?,?,?)",
+                (status, now(), job["novel_id"], job["chapter_number"], *ACTIVE),
             )
             if not changed.rowcount:
-                raise ValueError("chapter_is_terminal")
+                raise ValueError("chapter_busy")
 
-    def claim_job(self, lease_seconds=900):
+    def _interrupt_run(self, jid, error, ts):
+        # Preserve completed stages and their checkpoints for an explicit retry.
+        self.db.execute(
+            "UPDATE agent_runs SET status='FAILED',error=?,updated_at=? "
+            "WHERE job_id=? AND status IN ('RUNNING','PENDING')", (error, ts, jid),
+        )
+        self.db.execute(
+            "UPDATE agent_stages SET state='FAILED',error=?,finished_at=? "
+            "WHERE run_id IN (SELECT id FROM agent_runs WHERE job_id=?) AND state='RUNNING'",
+            (error, ts, jid),
+        )
+
+    def _recover_expired_jobs(self, max_attempts):
+        """Revoke expired owners inside the same write transaction as the next claim."""
+        ts = now()
+        rows = self.db.execute(
+            "SELECT id,novel_id,chapter_number,attempts FROM jobs "
+            "WHERE status='RUNNING' AND (locked_until IS NULL OR locked_until<=?)", (ts,),
+        ).fetchall()
+        for row in rows:
+            jid = row["id"]
+            # Even post-completion callbacks must lose the expired generation.
+            self.db.execute("DELETE FROM generation_claims WHERE job_id=?", (jid,))
+            exhausted = row["attempts"] >= max_attempts
+            self.db.execute(
+                "UPDATE jobs SET status=?,error=?,locked_until=NULL,next_attempt_at=NULL,updated_at=? "
+                "WHERE id=?", ("FAILED" if exhausted else "PENDING", "job_lease_expired", ts, jid),
+            )
+            if exhausted:
+                self._interrupt_run(jid, "job_lease_expired", ts)
+                self.db.execute(
+                    "UPDATE chapters SET status='FAILED',updated_at=? WHERE novel_id=? AND number=? "
+                    "AND status IN (?,?,?,?)", (ts, row["novel_id"], row["chapter_number"], *ACTIVE),
+                )
+                self._restore_rewrite(jid)
+
+    def claim_job(self, lease_seconds=900, *, max_attempts=3):
         conn = self.db
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE jobs SET status='PENDING',locked_until=NULL "
-                "WHERE status='RUNNING' AND locked_until < ?",
-                (now(),),
-            )
+            self._recover_expired_jobs(max_attempts)
             row = conn.execute(
                 "SELECT * FROM jobs WHERE status='PENDING' AND "
                 "(next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at LIMIT 1",
@@ -552,6 +584,14 @@ class Store:
         self.record_audit(cancelled[0], "job_cancelled", {"job": jid, "chapter": cancelled[1]})
         return True
 
+    def _require_generation_idle(self, nid, number):
+        # REVIEWING also describes an author's saved edit. Only a live job owns it.
+        if self.db.execute(
+            "SELECT 1 FROM jobs WHERE novel_id=? AND chapter_number=? "
+            "AND status IN ('PENDING','RUNNING') LIMIT 1", (nid, number),
+        ).fetchone():
+            raise ValueError("chapter_busy")
+
     def rewrite_chapter(self, cid, expected_updated_at=None):
         """Queue a replacement while retaining drafts, exports, audit and usage."""
         ch = self.chapter_by_id(cid)
@@ -587,13 +627,7 @@ class Store:
                 raise ValueError("chapter_already_exported")
             if now_status["status"] in ACTIVE and now_status["status"] != "REVIEWING":
                 raise ValueError("chapter_busy")
-            active = conn.execute(
-                "SELECT 1 FROM jobs WHERE novel_id=? AND chapter_number=? "
-                "AND status IN ('PENDING','RUNNING')",
-                (nid, number),
-            ).fetchone()
-            if active:
-                raise ValueError("chapter_busy")
+            self._require_generation_idle(nid, number)
             latest_now = int(
                 conn.execute(
                     "SELECT COALESCE(MAX(number),0) FROM chapters WHERE novel_id=?", (nid,)
@@ -647,7 +681,11 @@ class Store:
                 self.check_claim(job)
             except ValueError:
                 return False
-            retry = job["attempts"] < max_attempts
+            chapter = self.db.execute(
+                "SELECT status FROM chapters WHERE novel_id=? AND number=?",
+                (job["novel_id"], job["chapter_number"]),
+            ).fetchone()
+            retry = bool(chapter and chapter[0] in ACTIVE and job["attempts"] < max_attempts)
             status = "PENDING" if retry else "FAILED"
             retry_at = (
                 (datetime.now(timezone.utc) + timedelta(seconds=min(60, 2 ** job["attempts"]))).isoformat()
@@ -659,8 +697,8 @@ class Store:
             )
             self.db.execute(
                 "UPDATE chapters SET status=?,updated_at=? WHERE novel_id=? AND number=? "
-                "AND status NOT IN ('PUBLISHED_MANUALLY','CANCELLED')",
-                (status, now(), job["novel_id"], job["chapter_number"]),
+                "AND status IN (?,?,?,?)",
+                (status, now(), job["novel_id"], job["chapter_number"], *ACTIVE),
             )
             if not retry:
                 self._restore_rewrite(job["id"])
@@ -889,6 +927,7 @@ class Store:
         return target if type(target) is int and target >= 0 else 0
 
     def _require_review(self, chapter):
+        self._require_generation_idle(chapter["novel_id"], chapter["number"])
         if not self._passed(chapter):
             raise ValueError("chapter_cannot_be_approved")
         version = self.get_novel(chapter["novel_id"])["story_bible_version"]
@@ -928,6 +967,7 @@ class Store:
     def record_review(self, cid, result, *, expected_updated_at=None, expected_bible_version=None):
         with self.tx():
             current = self._editable_snapshot(cid, expected_updated_at)
+            self._require_generation_idle(current["novel_id"], current["number"])
             if expected_bible_version is not None:
                 if self.get_novel(current["novel_id"])["story_bible_version"] != expected_bible_version:
                     raise ValueError("story_bible_changed_since_load")
@@ -1118,15 +1158,7 @@ class Store:
                     "UPDATE jobs SET status='CANCELLED',error='manual_edit',locked_until=NULL,"
                     "next_attempt_at=NULL,updated_at=? WHERE id=?", (now(), pending["id"]),
                 )
-                self.db.execute(
-                    "UPDATE agent_runs SET status='FAILED',error='manual_edit',updated_at=? "
-                    "WHERE job_id=? AND status IN ('RUNNING','PENDING')", (now(), pending["id"]),
-                )
-                self.db.execute(
-                    "UPDATE agent_stages SET state='FAILED',error='manual_edit',finished_at=? "
-                    "WHERE run_id IN (SELECT id FROM agent_runs WHERE job_id=?) AND state='RUNNING'",
-                    (now(), pending["id"]),
-                )
+                self._interrupt_run(pending["id"], "manual_edit", now())
                 self.db.execute("INSERT INTO audit_log VALUES (?,?,?,?,?)", (
                     str(uuid.uuid4()), ch["novel_id"], "generation_stopped_by_edit",
                     dumps({"chapter": ch["number"], "job": pending["id"]}), now(),
@@ -1263,6 +1295,8 @@ class Store:
             c = self.chapter(job["novel_id"], job["chapter_number"])
             if not c or c["status"] in TERMINAL:
                 raise ValueError("chapter_is_terminal")
+            if c["status"] not in ACTIVE:
+                raise ValueError("chapter_busy")
             if job.get("_bible_version") is not None:
                 if self.get_novel(job["novel_id"])["story_bible_version"] != job["_bible_version"]:
                     raise ValueError("story_bible_changed_since_load")

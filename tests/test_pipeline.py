@@ -205,6 +205,105 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.store.chapter(self.novel["id"], 1)["status"], "WAITING_APPROVAL")
         self.assertEqual(repo.find_run(job["id"])["status"], "SUCCEEDED")
 
+    def _expire_generation(self, job):
+        self.store.db.execute(
+            "UPDATE jobs SET locked_until='2000-01-01T00:00:00+00:00' WHERE id=?", (job["id"],)
+        )
+
+    def test_expiry_limit_is_honoured_by_all_worker_entry_points(self):
+        from unittest.mock import patch
+        from novel_agent.worker import _process_one_stream, run_once_stream
+
+        service = self._service(SeqClient([]), max_job_attempts=1)
+        path = Path(self.tmp.name) / "db.sqlite3"
+        runners = (
+            lambda: run_once(self.store, service),
+            lambda: run_once_stream(self.store, service),
+            lambda: _process_one_stream(service.config, path),
+        )
+        for number, run in enumerate(runners, 1):
+            with self.subTest(worker=number):
+                job, _ = self.store.create_job(self.novel["id"], number)
+                stale = self.store.claim_job()
+                self._expire_generation(stale)
+                with patch("novel_agent.worker.AsyncLLMClient") as client, \
+                     patch.object(NovelService, "process") as sync, \
+                     patch.object(NovelService, "process_stream") as streaming:
+                    self.assertFalse(run())
+                    client.assert_not_called()
+                    sync.assert_not_called()
+                    streaming.assert_not_called()
+                failed = self.store.get_job(job["id"])
+                self.assertEqual((failed["status"], failed["attempts"]), ("FAILED", 1))
+                self.assertEqual(failed["error"], "job_lease_expired")
+                self.assertIsNone(failed["locked_until"])
+                self.assertIsNone(failed["next_attempt_at"])
+                self.assertEqual(self.store.chapter(self.novel["id"], number)["status"], "FAILED")
+                self.assertFalse(self.store.fail_job(stale, "late failure"))
+
+    def test_expiry_exhaustion_revokes_old_generation_and_preserves_done_stages(self):
+        nid = self.novel["id"]
+        job, _ = self.store.create_job(nid, 1)
+        for attempt in range(1, 4):
+            stale = self.store.claim_job()
+            self.assertEqual((stale["id"], stale["attempts"]), (job["id"], attempt))
+            if attempt == 3:
+                repo = CheckpointRepository(self.store, stale)
+                run = repo.create_run(stale, ["outline", "chapter"], 0, False)
+                repo.mark_stage_started(run["id"], "outline")
+                repo.mark_stage_done(run["id"], "outline", {}, "{}")
+                repo.mark_stage_started(run["id"], "chapter")
+            self._expire_generation(stale)
+
+        following, _ = self.store.create_job(nid, 2)
+        peer = Store(Path(self.tmp.name) / "db.sqlite3")
+        try:
+            self.assertEqual(peer.claim_job()["id"], following["id"])
+        finally:
+            peer.close()
+        self.assertEqual(self.store.get_job(job["id"])["status"], "FAILED")
+        self.assertEqual(repo.find_run(job["id"])["status"], "FAILED")
+        self.assertEqual(repo.stage_states(run["id"]), {"outline": "DONE", "chapter": "FAILED"})
+        with self.assertRaisesRegex(ValueError, "job_lease_lost"):
+            repo.mark_run_succeeded(run["id"])
+        with self.assertRaisesRegex(ValueError, "job_lease_lost"):
+            self.store.save_generation(stale, json.loads(chapter_json()), "", {"passed": True}, usage(), {})
+        self.assertEqual(self.store.chapter(nid, 1)["content"], "")
+        self.assertIsNone(self.store.claim_job())
+
+    def test_expiry_restores_rewrite_source_without_losing_approval(self):
+        nid = self.novel["id"]
+        job, _ = self.store.create_job(nid, 1)
+        self.assertTrue(self._service(SeqClient([chapter_json()])).process(job))
+        cid = self.store.chapter(nid, 1)["id"]
+        old = self.store.approve_chapter(cid)
+        before = self.store.draft_history(cid)
+        rewrite = self.store.rewrite_chapter(cid)
+        self._expire_generation(self.store.claim_job())
+        client = SeqClient([chapter_json(content="Unexpected replacement")])
+        self.assertFalse(run_once(self.store, self._service(client, max_job_attempts=1)))
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.store.get_job(rewrite["id"])["status"], "FAILED")
+        restored = self.store.chapter_by_id(cid)
+        self.assertEqual((restored["status"], restored["content"]), ("DRAFT_READY", old["content"]))
+        self.assertEqual(self.store.draft_history(cid), before)
+        self.assertEqual(len(self.store.usage(nid)), 1)
+        self.assertTrue(self.store.create_export_job(restored, "txt")[1])
+
+    def test_rejected_rewrite_remains_a_separate_draft(self):
+        nid = self.novel["id"]
+        job, _ = self.store.create_job(nid, 1)
+        self.assertTrue(self._service(SeqClient([chapter_json()])).process(job))
+        old = self.store.chapter(nid, 1)
+        rewrite = self.store.rewrite_chapter(old["id"])
+        rejected = json.loads(chapter_json(content="Candidate"))
+        rejected["foreshadowingResolved"] = ["unknown-clue"]
+        self.assertFalse(self._service(SeqClient([json.dumps(rejected)])).process(rewrite))
+        self.assertEqual(self.store.chapter(nid, 1)["status"], "FAILED")
+        history = self.store.draft_history(old["id"])
+        self.assertEqual([(v["content"], v["passed"]) for v in history],
+                         [(old["content"], True), ("Candidate", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -702,6 +702,76 @@ class ReviewFlowHttpTests(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertEqual(len(self.store.jobs(self.novel["id"])), 1)
 
+    def test_rewrite_blocks_old_review_until_an_author_edit_revokes_the_claim(self):
+        original = self._generate()
+        cid = original["id"]
+        base = "/api/chapters/" + cid
+        rewrite = self._post(base + "/rewrite")["job"]
+        self.assertEqual(self._status_code("POST", base + "/review", {}), 409)
+        job = self.store.claim_job()
+        self.assertEqual(job["id"], rewrite["id"])
+        self.store.set_generation_status(job, "REVIEWING")
+        during = self.store.chapter_by_id(cid)
+        version = {"expectedUpdatedAt": during["updated_at"]}
+        self.assertEqual(self._status_code("POST", base + "/review", version), 409)
+        self.assertEqual(self._status_code("POST", base + "/approve", version), 409)
+        self.assertEqual(self._status_code("PATCH", base, {
+            "content": "stale", "expectedUpdatedAt": original["updated_at"],
+        }), 409)
+        self.assertEqual(self.store.get_job(job["id"])["status"], "RUNNING")
+        self.assertEqual(self.store.chapter_by_id(cid), during)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM review_results").fetchone()[0], 1)
+
+        edited = self._patch(base, {**version, "content": "作者保留的修订稿。"})
+        self.assertEqual(self.store.get_job(job["id"])["status"], "CANCELLED")
+        self.assertFalse(self.store.fail_job(job, "late failure"))
+        with self.assertRaisesRegex(ValueError, "job_lease_lost"):
+            self.store.set_generation_status(job, "GENERATING")
+        self.assertTrue(self._post(base + "/review", {"expectedUpdatedAt": edited["updated_at"]})["passed"])
+        self._post(base + "/approve")
+        ids = {"novelId": self.novel["id"], "chapterNumber": 1}
+        receipt = self._post(base + "/export", ids)
+        published = self._post(base + "/manual-publish", {
+            **ids, "platform": "fixture", "operator": "author", "exportId": receipt["exportId"],
+        })
+        self.assertEqual(published["status"], "PUBLISHED_MANUALLY")
+        self.assertEqual(published["content"], edited["content"])
+
+    def test_rewrite_cannot_deliver_overlapping_legacy_states(self):
+        # Recreate an old workspace where a review already raced with the worker.
+        ch = self._generate()
+        cid = ch["id"]
+        base = "/api/chapters/" + cid
+        ids = {"novelId": self.novel["id"], "chapterNumber": 1}
+        self._post(base + "/approve")
+        receipt = self._post(base + "/export", ids)
+        db = self.store.db
+
+        def legacy_state(status):
+            db.execute("UPDATE chapters SET status=? WHERE id=?", (status, cid))
+
+        legacy_state("DRAFT_READY")
+        self._post(base + "/rewrite")
+        owner = self.store.claim_job()
+        legacy_state("WAITING_APPROVAL")
+        self.assertEqual(self._status_code("POST", base + "/approve", {}), 409)
+        legacy_state("DRAFT_READY")
+        self.assertEqual(self._status_code("POST", base + "/export", {**ids, "format": "md"}), 409)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM export_jobs").fetchone()[0], 1)
+        legacy_state("EXPORTED")
+        publication = {**ids, "operator": "tester", "platform": "offline", "exportId": receipt["exportId"]}
+        for route in ("/publish", "/manual-publish"):
+            self.assertEqual(self._status_code("POST", base + route, publication), 409)
+        self.assertEqual(self.store.get_novel(self.novel["id"])["current_chapter"], 0)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM publish_records").fetchone()[0], 0)
+        with self.assertRaisesRegex(ValueError, "chapter_busy"):
+            self.store.set_generation_status(owner, "GENERATING")
+        with self.assertRaisesRegex(ValueError, "chapter_busy"):
+            self.store.save_generation(owner, json.loads(chapter_raw("late")), "", {"passed": True}, {}, {})
+        self.assertEqual(self.store.chapter_by_id(cid)["content"], ch["content"])
+        self.assertTrue(self.store.cancel_job(owner["id"]))
+        self.assertEqual(self._post(base + "/publish", publication)["status"], "PUBLISHED_MANUALLY")
+
 
 if __name__ == "__main__":
     unittest.main()
