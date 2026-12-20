@@ -337,6 +337,67 @@ class ReviewFlowHttpTests(unittest.TestCase):
         self.assertEqual(self.store.chapter_by_id(ch["id"])["content"], ch["content"])
         self._post(base + "/export", {"novelId": self.novel["id"], "chapterNumber": 1})
 
+    def test_identical_confirmation_retry_reuses_result_after_a_lost_reply(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        ids = {"novelId": self.novel["id"], "chapterNumber": 1}
+        self._post(base + "/approve")
+        receipt = self._post(base + "/export", ids)
+        version = self.store.chapter_by_id(ch["id"])["updated_at"]
+        request = {**ids, "operator": "fixture", "platform": "offline",
+                   "publishedAt": "2026-01-01T00:00:00Z", "expectedUpdatedAt": version}
+        first = self._post(base + "/publish", request)
+        second = self._post(base + "/manual-publish", request)
+        self.assertEqual(first["publish_record"], second["publish_record"])
+        self.assertEqual(first["updated_at"], second["updated_at"])
+        self.assertEqual(first["publish_record"]["exportId"], receipt["exportId"])
+        self.assertEqual(self.store.get_novel(self.novel["id"])["story_bible_version"], 2)
+        for field in ("operator", "platform", "notes", "externalUrl", "exportId", "expectedUpdatedAt", "publishedAt"):
+            self.assertEqual(self._status_code("POST", base + "/publish",
+                                              {**request, field: "different"}), 409, field)
+        for table in ("publish_records", "publish_jobs"):
+            self.assertEqual(self.store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 1)
+        self.assertEqual(len(self.store.audit_trail(action="chapter_published")), 1)
+
+    def test_retry_does_not_throw_away_an_externally_edited_copy(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        data = {"novelId": self.novel["id"], "chapterNumber": 1, "format": "txt"}
+        self._post(base + "/approve")
+        first = self._post(base + "/export", data)
+        path = Path(first["path"])
+        approved = path.read_bytes()
+        path.write_bytes(b"local author annotations")
+        fresh = self._post(base + "/export", data)
+        self.assertEqual(path.read_bytes(), b"local author annotations")
+        self.assertNotEqual(fresh["path"], first["path"])
+        self.assertEqual(Path(fresh["path"]).read_bytes(), approved)
+        self.assertFalse(fresh["idempotent"])
+        self.assertTrue(self._post(base + "/export", data)["idempotent"])
+        self.assertEqual(self._status_code("GET", first["downloadUrl"]), 404)
+        self.assertEqual(self._status_code("POST", base + "/publish", {
+            **data, "operator": "a", "platform": "manual", "exportId": first["exportId"]}), 409)
+        with urllib.request.urlopen(self.base + fresh["downloadUrl"], timeout=5) as response:
+            self.assertEqual(response.read(), approved)
+
+    def test_live_export_has_one_owner_and_expired_writer_cannot_overwrite(self):
+        ch = self._generate()
+        base = "/api/chapters/" + ch["id"]
+        body = {"novelId": self.novel["id"], "chapterNumber": 1, "format": "txt"}
+        approved = self._post(base + "/approve")
+        stale, _ = self.store.create_export_job(approved, "txt")
+        self.assertEqual(self._status_code("POST", base + "/export", body), 409)
+        self.store.db.execute("UPDATE export_jobs SET updated_at=? WHERE id=?",
+                              ("2000-01-01T00:00:00+00:00", stale["id"]))
+        fresh = self._post(base + "/export", body)
+        self.assertNotEqual(fresh["exportId"], stale["id"])
+        with self.assertRaisesRegex(ValueError, "chapter_changed_since_load"):
+            self.store.complete_export_job(stale, Path(fresh["path"]))
+        self.store.fail_export_job(stale, "late")
+        self.assertEqual(self.store.db.execute(
+            "SELECT status FROM export_jobs WHERE id=?", (stale["id"],)).fetchone()[0], "SUPERSEDED")
+        self.assertEqual(self.store.current_receipt(approved)["id"], fresh["exportId"])
+
     def test_approval_does_not_reopen_publication_or_export(self):
         chapter = self._generate()
         path = "/api/chapters/" + chapter["id"]
@@ -367,10 +428,16 @@ class ReviewFlowHttpTests(unittest.TestCase):
         original = first.read_bytes()
         self.assertTrue(self._post(base + "/export", data)["idempotent"])
         first.unlink()
-        self.assertFalse(self._post(base + "/export", data)["idempotent"])
-        self.assertEqual(first.read_bytes(), original)
-        first.write_text("synthetic damage", encoding="utf8")
-        self.assertFalse(self._post(base + "/export", data)["idempotent"])
+        repaired = self._post(base + "/export", data)
+        self.assertFalse(repaired["idempotent"])
+        self.assertFalse(first.exists())
+        replacement = Path(repaired["path"])
+        self.assertEqual(replacement.read_bytes(), original)
+        replacement.write_text("synthetic damage", encoding="utf8")
+        recovered = self._post(base + "/export", data)
+        self.assertFalse(recovered["idempotent"])
+        self.assertEqual(replacement.read_text("utf8"), "synthetic damage")
+        first = Path(recovered["path"])
         self.assertEqual(first.read_bytes(), original)
         self._patch(base, {"content": "第二稿内容。\n\n不同的结尾。"})
         self.assertTrue(self._post(base + "/review")["passed"])

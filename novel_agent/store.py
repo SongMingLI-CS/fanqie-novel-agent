@@ -1174,6 +1174,15 @@ class Store:
             current = self.chapter(nid, number)
             if chapter_id is not None and (not current or current["id"] != chapter_id):
                 raise ValueError("chapter_identity_mismatch")
+            if current and current["status"] == "PUBLISHED_MANUALLY":
+                prior = current.get("publish_record") or {}
+                # Only a request bound to the same author intent may replay a lost reply.
+                fields = ("platform", "operator", "externalUrl", "notes", "publishedAt",
+                          "expectedUpdatedAt", "novelId", "chapterNumber", "exportId")
+                if ((record.get("expectedUpdatedAt") or record.get("exportId"))
+                        and all(prior.get(key) == record.get(key) for key in fields)):
+                    return
+                raise ValueError("chapter_already_published")
             if not current or current["status"] != "EXPORTED":
                 raise ValueError("chapter_must_be_exported_before_manual_publish")
             if expected_updated_at is not None and current["updated_at"] != expected_updated_at:
@@ -1392,12 +1401,26 @@ class Store:
         row = self.db.execute("SELECT * FROM book_files WHERE id=?", (jid,)).fetchone()
         return dict(row) if row else None
 
-    def create_export_job(self, chapter, fmt):
+    def create_export_job(self, chapter, fmt, *, replace=None, lease_seconds=900):
         with self.tx():
             current = self._editable_snapshot(chapter["id"], chapter["updated_at"])
             self._require_approval(current)
             existing = self.export_job(current, fmt)
-            if existing:
+            if replace is not None:
+                if (not existing or (existing["id"], existing["updated_at"], existing["status"]) !=
+                        (replace["id"], replace["updated_at"], replace["status"])):
+                    raise ValueError("chapter_changed_since_load")
+                if existing["status"] == "PENDING":
+                    deadline = datetime.fromisoformat(existing["updated_at"]) + timedelta(seconds=lease_seconds)
+                    if deadline > datetime.now(timezone.utc):
+                        raise ValueError("chapter_busy")
+                # Keep receipts and files for inspection, but never reuse their path
+                # or let an old writer finish after a replacement was authorized.
+                self.db.execute(
+                    "UPDATE export_jobs SET status='SUPERSEDED',idempotency_key='retired:'||id,updated_at=? "
+                    "WHERE id=?", (now(), existing["id"])
+                )
+            elif existing:
                 return existing, False
             ts, jid = now(), str(uuid.uuid4())
             self.db.execute(
@@ -1416,11 +1439,14 @@ class Store:
             if job["idempotency_key"] != self._export_key(current, job["format"]):
                 raise ValueError("chapter_changed_since_load")
             ts = now()
-            self.db.execute(
-                "UPDATE export_jobs SET status='SUCCEEDED',path=?,error='',updated_at=? WHERE id=?",
-                (str(path), ts, job["id"]),
-            )
-            self.db.execute("INSERT OR REPLACE INTO export_integrity VALUES (?,?,?,?)",
+            changed = self.db.execute(
+                "UPDATE export_jobs SET status='SUCCEEDED',path=?,error='',updated_at=? WHERE id=? "
+                "AND status='PENDING' AND idempotency_key=?",
+                (str(path), ts, job["id"], job["idempotency_key"]),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("chapter_changed_since_load")
+            self.db.execute("INSERT INTO export_integrity VALUES (?,?,?,?)",
                             (job["id"], digest, size, self._draft_id(current["id"])))
             self.db.execute(
                 "UPDATE chapters SET status='EXPORTED',exported_at=?,updated_at=? WHERE id=?",
@@ -1436,11 +1462,11 @@ class Store:
 
         Without this the row stayed ``PENDING`` forever after an I/O error and the
         idempotency check would keep reporting a job that never produced a file.
-        A later retry flips the same row back to ``SUCCEEDED``.
+        A retry reserves a separate identity so a late writer cannot win.
         """
         with self.tx():
             self.db.execute(
-                "UPDATE export_jobs SET status='FAILED',error=?,updated_at=? WHERE id=? AND status!='SUCCEEDED'",
+                "UPDATE export_jobs SET status='FAILED',error=?,updated_at=? WHERE id=? AND status='PENDING'",
                 (str(error)[:500], now(), job["id"]),
             )
 

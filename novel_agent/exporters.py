@@ -105,7 +105,9 @@ def export_chapter(chapter, novel, fmt, directory):
             temporary.write_bytes(_docx_bytes(title, subtitle, content))
         else:
             temporary.write_text(body, encoding='utf-8')
-        os.replace(temporary, path)
+        # A completed file is immutable. An unrelated file or a racing
+        # publication must never be replaced during retries.
+        os.link(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return path

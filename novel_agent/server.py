@@ -671,6 +671,14 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 raise ApiError(400, "invalid_request", "chapterNumber_must_be_an_integer")
             chapter = self._match_chapter(parts[2], nid, number)
+            if chapter["status"] == "PUBLISHED_MANUALLY":
+                prior = chapter.get("publish_record") or {}
+                if not (data.get("expectedUpdatedAt") or data.get("exportId")):
+                    raise ApiError(409, "conflict", "chapter_already_published")
+                repeated = {"exportId": prior.get("exportId"), **data}
+                store.manual_publish(nid, number, repeated, chapter_id=parts[2],
+                                     expected_updated_at=data.get("expectedUpdatedAt"))
+                return self._reply(200, _public_chapter(chapter))
             receipt = store.current_receipt(chapter, data.get("exportId"))
             stream = self._verified_file(receipt["id"]) if receipt else None
             if stream is None:
@@ -929,14 +937,20 @@ class Handler(BaseHTTPRequestHandler):
         if data.get("expectedUpdatedAt", chapter["updated_at"]) != chapter["updated_at"]:
             raise ApiError(409, "conflict", "chapter_changed_since_load")
         novel = self._novel_or_404(nid)
-        job, _ = store.create_export_job(chapter, fmt)
+        job, created = store.create_export_job(chapter, fmt)
+        if not created:
+            cached = self._verified_file(job["id"])
+            if cached is not None:
+                cached.close()
+                if chapter["status"] == "EXPORTED":
+                    return self._reply(200, {
+                        "path": job["path"], "status": "EXPORTED", "exportId": job["id"],
+                        "downloadUrl": f"/api/exports/{job['id']}/download", "idempotent": True,
+                    })
+            job, _ = store.create_export_job(
+                chapter, fmt, replace=job, lease_seconds=config.job_timeout
+            )
         url = f"/api/exports/{job['id']}/download"
-        cached = self._verified_file(job["id"])
-        if cached is not None:
-            cached.close()
-            if chapter["status"] == "EXPORTED":
-                return self._reply(200, {"path": job["path"], "status": "EXPORTED",
-                                         "downloadUrl": url, "idempotent": True})
         try:
             path = export_chapter(chapter, novel, fmt, config.data_dir / "exports" / "chapters" / job["id"])
             store.complete_export_job(job, path, expected_updated_at=chapter["updated_at"])
@@ -947,7 +961,7 @@ class Handler(BaseHTTPRequestHandler):
             store.fail_export_job(job, type(exc).__name__)
             raise ApiError(500, "export_failed", "chapter_export_failed") from exc
         return self._reply(200, {"path": str(path), "status": "EXPORTED",
-                                 "downloadUrl": url, "idempotent": False})
+                                 "downloadUrl": url, "idempotent": False, "exportId": job["id"]})
 
     def _export_book(self, nid, data):
         """POST /api/novels/<id>/export-book: one complete-book file (txt/md)."""
