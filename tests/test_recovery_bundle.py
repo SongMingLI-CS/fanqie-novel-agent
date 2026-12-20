@@ -22,7 +22,8 @@ class RecoveryTests(unittest.TestCase):
         self.data = self.root / "source"
         self.db = self.data / "novel.sqlite3"
         self.archive = self.root / "archive.zip"
-        self.dest = self.root / "recovered"
+        # Keep a noncanonical spelling, as can also happen with Windows TEMP aliases.
+        self.dest = self.data / ".." / "recovered"
         self.store = Store(self.db)
         self.addCleanup(self.store.close)
         sid = self.store.create_novel("离线演练", {"mainline": "合成内容"})["id"]
@@ -77,9 +78,16 @@ class RecoveryTests(unittest.TestCase):
         try:
             receipt = restored.current_receipt(restored.chapter_by_id(self.cid))
             self.assertEqual(receipt["id"], self.jid)
-            for row, expected in [(receipt, "测试正文"), (restored.book_receipt(self.book_id), "合订本")]:
+            root = self.dest.resolve(strict=True)
+            self.assertEqual(root, (self.root / "recovered").resolve(strict=True))
+            for row, kind, job_id, fmt, expected in (
+                (receipt, "chapters", self.jid, "txt", "测试正文"),
+                (restored.book_receipt(self.book_id), "books", self.book_id, "md", "合订本"),
+            ):
                 path = Path(row["path"])
-                self.assertTrue(path.resolve().is_relative_to(self.dest))
+                self.assertTrue(path.is_absolute())
+                self.assertEqual(path.resolve(strict=True).relative_to(root),
+                                 Path("exports") / kind / job_id / f"document.{fmt}")
                 self.assertEqual(path.read_text("utf8"), expected)
                 self.assertEqual(path.stat().st_size, row["size"])
             self.assertFalse(restored.worker_online())
