@@ -112,6 +112,24 @@ class Store:
 
     # -- connections ---------------------------------------------------------
 
+    @classmethod
+    @contextmanager
+    def read_only(cls, path):
+        """Read metrics on one thread without initializing or altering the schema."""
+        store = cls.__new__(cls)
+        store._path = str(path)
+        store._local = threading.local()
+        db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+        store._local.conn = db
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            yield store
+        finally:
+            store.close()
+
     def _connect(self):
         # isolation_level=None disables sqlite3's implicit transaction handling;
         # every transaction is opened/committed explicitly. timeout + busy_timeout

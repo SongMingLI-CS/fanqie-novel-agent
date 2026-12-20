@@ -5,6 +5,13 @@ Zero runtime dependencies (pure stdlib + this package). Usage::
     python -m novel_agent.ops stats  --db data/novel.sqlite3 --days 14
     python -m novel_agent.ops backup --db data/novel.sqlite3 --out backups/novel-2026-09-04.sqlite3
     python -m novel_agent.ops vacuum --db data/novel.sqlite3
+    python -m novel_agent.ops pack --db data/novel.sqlite3 --out workspace.zip
+    python -m novel_agent.ops verify-pack --archive workspace.zip
+    python -m novel_agent.ops restore --archive workspace.zip --to new-data
+
+Stop all writers and drain the queue before using pack. The portable package
+contains sensitive author data. It excludes local settings, credentials, logs,
+previews, unregistered files and tools. Keep the original workspace intact.
 
 ``backup`` uses the SQLite online backup API, so it is safe to run while a
 server or worker is actively writing (the store runs in WAL mode). ``stats``
@@ -20,6 +27,7 @@ import sys
 from pathlib import Path
 
 from novel_agent.store import Store
+from novel_agent import recovery
 
 
 def _db_path(value):
@@ -38,12 +46,12 @@ def _file_size(path):
 
 def cmd_stats(args):
     path = _db_path(args.db)
-    store = Store(path)  # read-only metrics; Store only ensures schema exists
     try:
-        metrics = store.metrics()
-        series = store.usage_series(args.days)
-    finally:
-        store.close()
+        with Store.read_only(path) as store:
+            metrics = store.metrics()
+            series = store.usage_series(args.days)
+    except sqlite3.Error as exc:
+        raise SystemExit("statistics unavailable: verify database and schema version") from exc
     payload = {
         "database": str(path),
         "size_bytes": _file_size(path),
@@ -109,6 +117,10 @@ def cmd_backup(args):
     print(f"backup written: {out} ({_file_size(out)} bytes)")
 
 
+def cmd_workspace(args):
+    recovery.run(args, _verified_counts)
+
+
 def cmd_vacuum(args):
     path = _db_path(args.db)
     conn = sqlite3.connect(str(path))
@@ -142,6 +154,18 @@ def main(argv=None):
     p_verify = sub.add_parser("verify", help="verify a SQLite backup without migrating it")
     p_verify.add_argument("--db", required=True, help="backup database file")
     p_verify.set_defaults(func=cmd_verify)
+
+    portable = sub.add_parser("pack", help="pack an idle database with verified chapter and book exports")
+    portable.add_argument("--db", required=True)
+    portable.add_argument("--out", required=True, help="new .zip file on a hard-link capable filesystem")
+    portable.set_defaults(func=cmd_workspace)
+    inspect = sub.add_parser("verify-pack", help="verify a trusted workspace archive in temporary storage")
+    inspect.add_argument("--archive", required=True)
+    inspect.set_defaults(func=cmd_workspace)
+    restore = sub.add_parser("restore", help="verify and restore a trusted archive to a new workspace")
+    restore.add_argument("--archive", required=True)
+    restore.add_argument("--to", required=True, help="new data directory under an existing parent")
+    restore.set_defaults(func=cmd_workspace)
 
     p_vacuum = sub.add_parser("vacuum", help="checkpoint the WAL and reclaim space")
     p_vacuum.add_argument("--db", required=True, help="path to the SQLite database file")
