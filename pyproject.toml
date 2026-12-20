@@ -31,7 +31,25 @@ novel-agent-worker = "novel_agent.worker:main"
 novel-agent-ops = "novel_agent.ops:main"
 
 [tool.setuptools]
-packages = ["novel_agent"]
+include-package-data = false
+packages = [
+    "novel_agent", "novel_agent._bundle.static", "novel_agent._bundle.prompts",
+    "novel_agent._bundle.references",
+]
+
+[tool.setuptools.package-dir]
+"novel_agent._bundle.static" = "static"
+"novel_agent._bundle.prompts" = "prompts"
+"novel_agent._bundle.references" = ".agents/skills/novel-writer/references"
+
+[tool.setuptools.package-data]
+"novel_agent._bundle.static" = ["app.css", "app.js", "index.html"]
+"novel_agent._bundle.prompts" = [
+    "chapter.md", "outline.md", "polish.md", "repair.md", "request.md", "system.md",
+]
+"novel_agent._bundle.references" = [
+    "chapter-template.md", "review-rubric.md", "story-bible.md", "style-rules.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

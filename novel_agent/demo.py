@@ -48,7 +48,7 @@ from .replay import (
 from .service import NovelService
 from .store import Store
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = srv.ROOT
 
 
 class DemoServer:

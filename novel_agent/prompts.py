@@ -13,6 +13,8 @@ used.
 import re
 from pathlib import Path
 
+from .resources import resource_root
+
 # Matches <<name>> placeholders; names are [A-Za-z0-9_]+ only.
 _PLACEHOLDER = re.compile(r"<<(\w+)>>")
 
@@ -27,8 +29,7 @@ class PromptManager:
     """Loads and renders prompt templates from the ``prompts/`` directory."""
 
     def __init__(self, root=None):
-        # Default to the repository root (which also holds .agents/skills).
-        self.root = Path(root) if root else Path(__file__).resolve().parents[1]
+        self.root = Path(root) if root else resource_root()
         self.dir = self.root / "prompts"
         self._cache = {}
 

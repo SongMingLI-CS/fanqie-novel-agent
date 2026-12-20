@@ -18,6 +18,8 @@ Only the first file found is read.
 import os
 from pathlib import Path
 
+from .resources import resource_root
+
 
 class EnvFileError(ValueError):
     """Raised for a structurally broken line in an env file."""
@@ -30,7 +32,7 @@ def default_env_path():
     cwd_env = Path.cwd() / ".env"
     if cwd_env.is_file():
         return cwd_env
-    repo_env = Path(__file__).resolve().parents[1] / ".env"
+    repo_env = resource_root() / ".env"
     if repo_env.is_file():
         return repo_env
     return cwd_env

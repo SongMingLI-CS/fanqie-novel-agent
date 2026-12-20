@@ -11,6 +11,8 @@ startup rather than producing surprising behaviour mid-run.
 import os
 from pathlib import Path
 
+from .resources import default_data_dir
+
 
 class ConfigError(ValueError):
     """Raised when an environment variable cannot be parsed into its config type."""
@@ -57,11 +59,8 @@ class Config:
     """
 
     def __init__(self, **overrides):
-        # Anchor persistent state to the source project, not the launch cwd.
-        # This keeps the SQLite database on the project volume (F: in the local
-        # checkout) whether the server is started from PowerShell or an IDE.
-        default_data_dir = Path(__file__).resolve().parents[1] / "data"
-        data_dir = Path(_env_str("NOVEL_DATA_DIR", str(default_data_dir)))
+        # Keep the checkout path and avoid writing into site-packages in wheels.
+        data_dir = Path(_env_str("NOVEL_DATA_DIR", str(default_data_dir())))
         base_url = _env_str("DEEPSEEK_BASE_URL", "")
         ca_bundle = _env_str("DEEPSEEK_CA_BUNDLE", "")
         model = _env_str("DEEPSEEK_MODEL", "")

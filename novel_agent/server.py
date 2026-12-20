@@ -22,13 +22,14 @@ from .envfile import load_env
 from .events import EventRepository
 from .exporters import EXPORT_FORMATS, export_book, export_chapter
 from .logutil import setup_logging
+from .resources import resource_root
 from .reviewer import chapter_as_output, review
 from .service import NovelService
 from .store import Store
 
 logger = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = resource_root()
 MAX_BODY = 1_000_000  # 1 MB request-body cap for JSON endpoints.
 
 CONTENT_TYPES = {

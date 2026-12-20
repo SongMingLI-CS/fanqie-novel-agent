@@ -11,6 +11,7 @@ from .deepseek import (
 )
 from .exporters import export_chapter
 from .prompts import PromptManager
+from .resources import REFERENCE_FILES, reference_dir, resource_root
 from .reviewer import review
 from .stages import AgentPipeline, StageAbort
 
@@ -24,7 +25,7 @@ class NovelService:
         self.async_client = async_client
         self.events = events
         self.config = config
-        self.root = Path(root or Path(__file__).parents[1])
+        self.root = Path(root) if root else resource_root()
         self.prompts = PromptManager(self.root)
         self._delta_buf = ""
         self._delta_since = 0.0
@@ -75,7 +76,8 @@ class NovelService:
             )
     def context(self,nid,number):
         novel=self.store.get_novel(nid); recent=self.store.recent(nid,before=number); bible=self.compact_bible(novel['story_bible'])
-        refs=self.root/'.agents/skills/novel-writer/references'; skill='\n'.join((refs/x).read_text(encoding='utf-8') for x in ('story-bible.md','style-rules.md','chapter-template.md','review-rubric.md'))
+        refs = reference_dir(self.root)
+        skill = "\n".join((refs / name).read_text(encoding="utf-8") for name in REFERENCE_FILES)
         return novel,recent,bible,skill
 
     @staticmethod
