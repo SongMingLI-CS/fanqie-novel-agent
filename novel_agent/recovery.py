@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import zipfile
 import zlib
 from contextlib import closing
@@ -26,6 +27,13 @@ def _entries(conn):
         raise ValueError("drain the writing queue before packing the workspace")
     if conn.execute("SELECT 1 FROM export_jobs WHERE status='PENDING' LIMIT 1").fetchone():
         raise ValueError("finish outstanding exports before packing the workspace")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_usage'").fetchone():
+        if conn.execute(
+            "SELECT 1 FROM repair_usage WHERE application_status='pending' AND locked_until>? LIMIT 1",
+            (time.time(),),
+        ).fetchone():
+            raise ValueError("finish active foreshadowing repairs before packing the workspace")
+        conn.execute("UPDATE repair_usage SET application_status='unconfirmed' WHERE application_status='pending'")
     missing = conn.execute(
         "SELECT 1 FROM export_jobs j LEFT JOIN export_integrity i ON j.id=i.job_id "
         "WHERE j.status='SUCCEEDED' AND i.job_id IS NULL LIMIT 1"

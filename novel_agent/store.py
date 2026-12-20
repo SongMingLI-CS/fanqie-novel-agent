@@ -61,6 +61,13 @@ CREATE TABLE IF NOT EXISTS usage_context (
     usage_id TEXT PRIMARY KEY, stage TEXT NOT NULL, repair INTEGER NOT NULL,
     usage_known INTEGER NOT NULL, attempt INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS repair_usage (
+    usage_id TEXT PRIMARY KEY REFERENCES usage(id), novel_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
+    application_status TEXT NOT NULL, locked_until REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_repair_inflight ON repair_usage(chapter_id)
+    WHERE application_status='pending';
+CREATE INDEX IF NOT EXISTS idx_repair_novel ON repair_usage(novel_id);
 CREATE TABLE IF NOT EXISTS run_inputs (
     run_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL
 );
@@ -941,9 +948,58 @@ class Store:
                 (dumps(result), status, now(), cid),
             )
 
+    @contextmanager
+    def repair_attempt(self, chapter, version, model, seconds):
+        """Reserve one paid action before sending. Never keep a write lock across I/O."""
+        cid, nid = chapter["id"], chapter["novel_id"]
+        with self.tx():
+            self._editable_snapshot(cid, chapter["updated_at"])
+            if self.get_novel(nid)["story_bible_version"] != version:
+                raise ValueError("story_bible_changed_since_load")
+            self.db.execute(
+                "UPDATE repair_usage SET application_status='unconfirmed' "
+                "WHERE chapter_id=? AND application_status='pending' AND locked_until<=?", (cid, time.time())
+            )
+            if self.db.execute(
+                "SELECT 1 FROM repair_usage WHERE chapter_id=? AND application_status='pending'", (cid,)
+            ).fetchone():
+                raise ValueError("chapter_busy")
+            uid = self._append_usage({"id": None, "attempts": 1}, {
+                "model": model, "stage": "foreshadowing", "prompt_version": "foreshadowing-v1",
+                "request_status": "unknown", "repair": True, "usage_known": False,
+            })
+            self.db.execute("INSERT INTO repair_usage VALUES (?,?,?,'pending',?)",
+                            (uid, nid, cid, time.time() + seconds))
+        try:
+            yield uid
+        finally:
+            with self.tx():
+                self.db.execute(
+                    "UPDATE repair_usage SET application_status='rejected' "
+                    "WHERE usage_id=? AND application_status='pending'", (uid,)
+                )
+
+    def record_repair_response(self, uid, usage, error):
+        """A reply is billable even when validation or the later state update fails."""
+        def count(name):
+            value = usage.get(name)
+            return value if type(value) is int and 0 <= value < 2**63 else None
+
+        prompt, output = count("input_tokens"), count("output_tokens")
+        known = bool(usage.get("usage_known", True)) and None not in (prompt, output)
+        with self.tx():
+            updated = self.db.execute(
+                "UPDATE usage SET model=COALESCE(?,model),input_tokens=?,output_tokens=?,duration_ms=?,"
+                "request_status=?,error=? WHERE id=? AND request_status='unknown'",
+                (usage.get("model"), prompt or 0, output or 0, count("duration_ms") or 0,
+                 "failed" if error else "succeeded", error, uid),
+            )
+            if updated.rowcount:
+                self.db.execute("UPDATE usage_context SET usage_known=? WHERE usage_id=?", (int(known), uid))
+
     def repair_foreshadowing_marker(
         self, cid, marker, review_result, expected_updated_at,
-        expected_bible_version, new_bible=None, audit_detail=None,
+        expected_bible_version, new_bible=None, audit_detail=None, usage_id=None,
     ):
         """Clear one invalid resolved marker and optionally append a Bible version.
 
@@ -982,6 +1038,13 @@ class Store:
             if current_bible_version != expected_bible_version:
                 raise ValueError("story_bible_changed_since_load")
 
+            if usage_id is not None:
+                updated = self.db.execute(
+                    "UPDATE repair_usage SET application_status='applied' WHERE usage_id=? AND chapter_id=? "
+                    "AND application_status='pending' AND locked_until>?", (usage_id, cid, time.time())
+                ).rowcount
+                if not updated:
+                    raise ValueError("chapter_changed_since_load")
             if new_bible is not None:
                 next_version = current_bible_version + 1
                 self.db.execute(
@@ -1249,6 +1312,8 @@ class Store:
              int(usage.get("usage_known", False)), job["attempts"]),
         )
 
+        return usage_id
+
     def record_response(self, job, usage):
         # A late response still consumed provider resources. It cannot commit a draft.
         with self.tx():
@@ -1267,10 +1332,12 @@ class Store:
         return [
             dict(x)
             for x in self.db.execute(
-                "SELECT u.*, c.stage,c.repair,c.usage_known,c.attempt FROM usage u JOIN jobs j ON j.id=u.job_id "
+                "SELECT u.*,c.stage,c.repair,c.usage_known,c.attempt,r.chapter_id,r.application_status "
+                "FROM usage u LEFT JOIN jobs j ON j.id=u.job_id "
                 "LEFT JOIN usage_context c ON u.id=c.usage_id "
-                "WHERE j.novel_id=? ORDER BY u.created_at DESC, u.rowid DESC",
-                (nid,),
+                "LEFT JOIN repair_usage r ON u.id=r.usage_id "
+                "WHERE j.novel_id=? OR r.novel_id=? ORDER BY u.created_at DESC, u.rowid DESC",
+                (nid, nid),
             )
         ]
 
@@ -1418,6 +1485,7 @@ class Store:
         rows = self.db.execute(
             "SELECT substr(created_at,1,10) AS day, COUNT(*) AS requests, "
             "SUM(CASE WHEN request_status='succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+            "SUM(CASE WHEN request_status='unknown' THEN 1 ELSE 0 END) AS uncertain, "
             "COALESCE(SUM(input_tokens),0) AS input_tokens, "
             "COALESCE(SUM(output_tokens),0) AS output_tokens, "
             "COALESCE(SUM(duration_ms),0) AS duration_ms "
@@ -1438,7 +1506,8 @@ class Store:
                 "unknown_requests": int(row["unknown_requests"] or 0) if row else 0,
                 "requests": requests,
                 "succeeded": succeeded,
-                "failed": requests - succeeded,
+                "failed": requests - succeeded - int(row["uncertain"] if row else 0),
+                **({"unconfirmed": int(row["uncertain"])} if row and row["uncertain"] else {}),
                 "input_tokens": int(row["input_tokens"] or 0) if row else 0,
                 "output_tokens": int(row["output_tokens"] or 0) if row else 0,
                 "duration_ms": int(row["duration_ms"] or 0) if row else 0,
@@ -1460,16 +1529,19 @@ class Store:
         for r in conn.execute(
             "SELECT model, COUNT(*) AS c, "
             "SUM(CASE WHEN request_status='succeeded' THEN 1 ELSE 0 END) AS s, "
+            "SUM(CASE WHEN request_status='unknown' THEN 1 ELSE 0 END) AS uncertain, "
             "COALESCE(SUM(input_tokens),0) AS it, COALESCE(SUM(output_tokens),0) AS ot "
             "FROM usage GROUP BY model"
         ).fetchall():
             by_model[r["model"] or "unknown"] = {
                 "requests": int(r["c"] or 0),
                 "succeeded": int(r["s"] or 0),
-                "failed": int(r["c"] or 0) - int(r["s"] or 0),
+                "failed": int(r["c"] or 0) - int(r["s"] or 0) - int(r["uncertain"] or 0),
+                **({"unconfirmed": int(r["uncertain"])} if r["uncertain"] else {}),
                 "input_tokens": int(r["it"] or 0),
                 "output_tokens": int(r["ot"] or 0),
             }
+        usage_unconfirmed = scalar("SELECT COUNT(*) FROM usage WHERE request_status='unknown'")
         usage_total = scalar("SELECT COUNT(*) FROM usage")
         usage_succeeded = scalar("SELECT COUNT(*) FROM usage WHERE request_status='succeeded'")
         return {
@@ -1486,7 +1558,9 @@ class Store:
                 "byStatus": grouped("SELECT status, COUNT(*) FROM jobs GROUP BY status"),
             },
             "usage": {
-                "requests": {"total": usage_total, "succeeded": usage_succeeded, "failed": usage_total - usage_succeeded},
+                "requests": {"total": usage_total, "succeeded": usage_succeeded,
+                             "failed": usage_total - usage_succeeded - usage_unconfirmed,
+                             **({"unconfirmed": usage_unconfirmed} if usage_unconfirmed else {})},
                 "inputTokens": scalar("SELECT COALESCE(SUM(input_tokens),0) FROM usage"),
                 "outputTokens": scalar("SELECT COALESCE(SUM(output_tokens),0) FROM usage"),
                 "byModel": by_model,

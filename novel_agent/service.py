@@ -106,7 +106,7 @@ class NovelService:
         encoded = json.dumps(compact, ensure_ascii=False)
         return compact if len(encoded) <= limit else {'contextTruncated': True, 'facts': encoded[:max(0, limit - 100)]}
 
-    def generate_foreshadowing(self, chapter, bible, invalid_marker):
+    def generate_foreshadowing(self, chapter, bible, invalid_marker, *, usage_id=None):
         """Ask the configured model for one grounded, structured open clue."""
         system = (
             "你是严谨的长篇小说设定编辑。只能根据给定的章节正文、审查标记和故事圣经，"
@@ -123,25 +123,32 @@ class NovelService:
             "invalidResolvedMarker": invalid_marker,
             "storyBible": self.compact_bible(bible),
         }
-        raw, usage = self.client.complete(
-            system,
-            "请基于以下真实章节与设定提出一条待回收伏笔。不要复制错误的‘已回收’标记，"
-            "而要将它改写为适合在后续章节保持 OPEN 的清晰线索。\n\n"
-            + json.dumps(context, ensure_ascii=False),
-        )
+        usage, error = {}, "request_failed"
         try:
-            output = parse_output(raw)
-        except DeepSeekError as exc:
-            raise DeepSeekError("model returned invalid foreshadowing JSON", "invalid_foreshadowing") from exc
-        if not isinstance(output, dict):
-            raise DeepSeekError("model foreshadowing JSON must be an object", "invalid_foreshadowing")
-        key = output.get("key")
-        description = output.get("description")
-        if not isinstance(key, str) or not key.strip() or len(key.strip()) > 120:
-            raise DeepSeekError("model foreshadowing key must be 1 to 120 characters", "invalid_foreshadowing")
-        if not isinstance(description, str) or not description.strip() or len(description.strip()) > 2000:
-            raise DeepSeekError("model foreshadowing description must be 1 to 2000 characters", "invalid_foreshadowing")
-        return {"key": key.strip(), "description": description.strip()}, usage
+            raw, usage = self.client.complete(
+                system,
+                "请基于以下真实章节与设定提出一条待回收伏笔。不要复制错误的‘已回收’标记，"
+                "而要将它改写为适合在后续章节保持 OPEN 的清晰线索。\n\n"
+                + json.dumps(context, ensure_ascii=False),
+            )
+            error = "invalid_foreshadowing"
+            try:
+                output = parse_output(raw)
+            except DeepSeekError as exc:
+                raise DeepSeekError("model returned invalid foreshadowing JSON", "invalid_foreshadowing") from exc
+            if not isinstance(output, dict):
+                raise DeepSeekError("model foreshadowing JSON must be an object", "invalid_foreshadowing")
+            key = output.get("key")
+            description = output.get("description")
+            if not isinstance(key, str) or not key.strip() or len(key.strip()) > 120:
+                raise DeepSeekError("model foreshadowing key must be 1 to 120 characters", "invalid_foreshadowing")
+            if not isinstance(description, str) or not description.strip() or len(description.strip()) > 2000:
+                raise DeepSeekError("model foreshadowing description must be 1 to 2000 characters", "invalid_foreshadowing")
+            error = ""
+            return {"key": key.strip(), "description": description.strip()}, usage
+        finally:
+            if usage_id is not None:
+                self.store.record_repair_response(usage_id, usage or {}, error)
 
     def _begin(self, job):
         leased = self.store.start_execution(job, self.config.job_timeout)

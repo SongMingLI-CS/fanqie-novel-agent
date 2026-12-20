@@ -92,7 +92,9 @@ export type UsageRecord = {
   attempt?: number | null
   repair?: number | null
   id: string
-  job_id: string
+  job_id: string | null
+  chapter_id?: string | null
+  application_status?: 'pending' | 'rejected' | 'applied' | 'unconfirmed' | null
   model: string
   prompt_version: string
   input_tokens: number
@@ -150,6 +152,7 @@ export type DraftVersion = {
 }
 
 export type UsageDay = {
+  unconfirmed?: number
   unknown_requests?: number
   date: string
   requests: number
@@ -174,10 +177,10 @@ export type OpsMetrics = {
   chapters: { total: number; byStatus: Record<string, number> }
   jobs: { byStatus: Record<string, number> }
   usage: {
-    requests: { total: number; succeeded: number; failed: number }
+    requests: { total: number; succeeded: number; failed: number; unconfirmed?: number }
     inputTokens: number
     outputTokens: number
-    byModel: Record<string, { requests: number; succeeded: number; failed: number; input_tokens: number; output_tokens: number }>
+    byModel: Record<string, { requests: number; succeeded: number; failed: number; unconfirmed?: number; input_tokens: number; output_tokens: number }>
   }
   exports: { total: number; succeeded: number; byFormat: Record<string, number> }
   publishes?: { total: number; byPlatform?: Record<string, number> }

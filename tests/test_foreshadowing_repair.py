@@ -148,6 +148,13 @@ class ForeshadowingRepairApiTests(unittest.TestCase):
         ])
         self.assertEqual(self.store.draft_history(self.chapter["id"]), [])
         self.assertEqual(len(fake.calls), 1)
+        row, = self.store.usage(self.novel["id"])
+        self.assertEqual((row["stage"], row["request_status"], row["usage_known"]),
+                         ("foreshadowing", "succeeded", 1))
+        self.assertEqual((row["input_tokens"], row["output_tokens"]), (9, 7))
+        self.assertEqual(row["chapter_id"], self.chapter["id"])
+        self.assertEqual(self.store.usage_series(1)[0]["requests"], 1)
+        self.assertEqual(self.store.usage(self.store.create_novel("另一本", {})["id"]), [])
         self.assertIn(MARKER, fake.calls[0][1])
         self.assertIn(CONTENT.replace("\n", "\\n"), fake.calls[0][1])
 
@@ -163,6 +170,9 @@ class ForeshadowingRepairApiTests(unittest.TestCase):
             )
 
         self.assertEqual(caught.exception.code, 502)
+        row, = self.store.usage(self.novel["id"])
+        self.assertEqual((row["request_status"], row["usage_known"], row["input_tokens"]), ("failed", 1, 9))
+        self.assertNotIn(MARKER, row["error"])
         after = self.store.chapter_by_id(self.chapter["id"])
         self.assertEqual(after["foreshadowing_resolved"], before["foreshadowing_resolved"])
         self.assertEqual(after["review"], before["review"])
@@ -181,6 +191,7 @@ class ForeshadowingRepairApiTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.code, 409)
         self.assertEqual(fake.calls, [])
+        self.assertEqual(self.store.usage(self.novel["id"]), [])
         self.assertEqual(self.store.get_novel(self.novel["id"])["story_bible_version"], 1)
 
     def test_story_bible_changed_during_ai_request_is_not_overwritten(self):
@@ -205,8 +216,51 @@ class ForeshadowingRepairApiTests(unittest.TestCase):
         chapter = self.store.chapter_by_id(self.chapter["id"])
         novel = self.store.get_novel(self.novel["id"])
         self.assertIn(MARKER, chapter["foreshadowing_resolved"])
+        row, = self.store.usage(self.novel["id"])
+        self.assertEqual((row["usage_known"], row["input_tokens"], row["output_tokens"]), (1, 9, 7))
+        self.assertEqual(row["application_status"], "rejected")
         self.assertEqual(novel["story_bible_version"], 2)
         self.assertNotIn("noise-sample-origin", [item["key"] for item in novel["story_bible"]["foreshadowing"]])
+
+    def test_register_timeout_is_unknown_and_retry_needs_a_new_action(self):
+        from novel_agent.deepseek import DeepSeekError
+
+        def interrupted():
+            raise DeepSeekError("untrusted diagnostic", "first_byte_timeout")
+
+        fake = FakeClient("", interrupted)
+        srv.service = NovelService(self.store, fake, self.config, ROOT)
+        path = f"/api/chapters/{self.chapter['id']}/foreshadowing/register"
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self._post(path, self._payload())
+        self.assertEqual(caught.exception.code, 502)
+        row, = self.store.usage(self.novel["id"])
+        self.assertEqual((row["usage_known"], row["request_status"]), (0, "failed"))
+        self.assertNotIn("untrusted diagnostic", row["error"])
+        self.assertEqual(self.store.usage_series(1)[0]["unknown_requests"], 1)
+        self.assertEqual(len(fake.calls), 1)
+        srv.service = NovelService(self.store, FakeClient('{"key":"ok","description":"after"}'), self.config, ROOT)
+        self._post(path, self._payload())
+        self.assertEqual(len(self.store.usage(self.novel["id"])), 2)
+
+    def test_simultaneous_repair_call_only_pays_for_first_request(self):
+        path = f"/api/chapters/{self.chapter['id']}/foreshadowing/register"
+        failures = []
+
+        def duplicate():
+            fake.after_complete = None
+            try:
+                self._post(path, self._payload())
+            except urllib.error.HTTPError as error:
+                failures.append(error.code)
+
+        fake = FakeClient('{"key":"one","description":"detail"}', duplicate)
+        srv.service = NovelService(self.store, fake, self.config, ROOT)
+        self._post(path, self._payload())
+        self.assertEqual(failures, [409])
+        self.assertEqual(len(fake.calls), 1)
+        row, = self.store.usage(self.novel["id"])
+        self.assertEqual(row["application_status"], "applied")
 
     def test_repair_routes_still_require_server_authentication(self):
         srv.config.auth_token = "test-token"

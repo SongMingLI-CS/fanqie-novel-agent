@@ -784,24 +784,34 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(409, "conflict", "foreshadowing_marker_not_found")
 
         current_bible = novel.get("story_bible") or {}
+        if register:
+            if service is None:
+                raise ApiError(503, "unavailable", "story_writer_service_unavailable")
+            if not isinstance(current_bible.get("foreshadowing", []), list):
+                raise ApiError(409, "conflict", "story_bible_foreshadowing_must_be_an_array")
+            seconds = (config.connect_timeout + config.timeout + 60) * (config.max_retries + 1)
+            with store.repair_attempt(chapter, expected_bible_version, config.model, seconds) as uid:
+                return self._apply_repair(chapter, current_bible, marker, expected_bible_version, uid)
+        return self._apply_repair(chapter, current_bible, marker, expected_bible_version, None)
+
+    def _apply_repair(self, chapter, current_bible, marker, expected_bible_version, uid):
+        chapter_id = chapter["id"]
+        expected_updated_at = chapter["updated_at"]
+        resolved = chapter.get("foreshadowing_resolved") or []
         new_bible = None
         usage = {}
         audit_detail = {"operation": "clear_marker"}
         review_bible = current_bible
-        if register:
-            if service is None:
-                raise ApiError(503, "unavailable", "story_writer_service_unavailable")
+        if uid is not None:
             try:
-                candidate, usage = service.generate_foreshadowing(chapter, current_bible, marker)
+                candidate, usage = service.generate_foreshadowing(chapter, current_bible, marker, usage_id=uid)
             except DeepSeekError as exc:
                 status = 503 if exc.category == "configuration" else 502
                 raise ApiError(
-                    status, "foreshadowing_generation_failed", str(exc),
+                    status, "foreshadowing_generation_failed", "foreshadowing_generation_failed",
                     {"category": exc.category},
                 ) from exc
             foreshadowing = current_bible.get("foreshadowing", [])
-            if not isinstance(foreshadowing, list):
-                raise ApiError(409, "conflict", "story_bible_foreshadowing_must_be_an_array")
             if any(isinstance(item, dict) and item.get("key") == candidate["key"] for item in foreshadowing):
                 raise ApiError(409, "conflict", "foreshadowing_key_already_exists")
             entry = {
@@ -842,7 +852,7 @@ class Handler(BaseHTTPRequestHandler):
                 expected_updated_at,
                 expected_bible_version,
                 new_bible=new_bible,
-                audit_detail=audit_detail,
+                audit_detail=audit_detail, usage_id=uid,
             )
         except ValueError as exc:
             if str(exc) == "chapter_not_found":

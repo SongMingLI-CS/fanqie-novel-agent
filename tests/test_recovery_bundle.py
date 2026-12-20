@@ -62,6 +62,30 @@ class RecoveryTests(unittest.TestCase):
             self.invoke(argv)
         self.assertIsInstance(error.exception.code, str)
 
+    def test_repair_reservation_is_visible_and_cannot_be_transferred_while_live(self):
+        chapter = self.store.chapter_by_id(self.cid)
+        with self.store.repair_attempt(chapter, 1, "offline", 60) as uid:
+            summary = self.store.metrics()["usage"]["requests"]
+            self.assertEqual(summary, {"total": 1, "succeeded": 0, "failed": 0, "unconfirmed": 1})
+            self.assertEqual(self.store.usage_series(1)[0]["failed"], 0)
+            self.refused(self.pack)
+            self.assertFalse(self.archive.exists())
+            self.store.db.execute("UPDATE repair_usage SET locked_until=0 WHERE usage_id=?", (uid,))
+            self.invoke(self.pack)
+            self.invoke(self.restore)
+            restored = Store(self.dest / "novel.sqlite3")
+            try:
+                entry, = restored.usage(self.sid)
+                self.assertEqual(entry["application_status"], "unconfirmed")
+                self.assertEqual(entry["usage_known"], 0)
+            finally:
+                restored.close()
+            self.assertEqual(self.store.usage(self.sid)[0]["application_status"], "pending")
+            self.store.record_repair_response(uid, {"input_tokens": 3, "output_tokens": 4}, "")
+            self.store.record_repair_response(uid, {}, "late")
+            row, = self.store.usage(self.sid)
+            self.assertEqual((row["input_tokens"], row["output_tokens"], row["usage_known"]), (3, 4, 1))
+
     def test_restored_receipts_point_only_to_the_new_workspace(self):
         self.store.announce_worker("old-worker")
         self.invoke(self.pack)
