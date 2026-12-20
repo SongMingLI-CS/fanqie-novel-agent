@@ -31,6 +31,7 @@ from tenacity import (
 )
 
 from .deepseek import DeepSeekError, completion_url, token_usage
+from .meter import active_meter, receive_usage
 from .prompts import VERSION as PROMPT_VERSION
 
 logger = logging.getLogger(__name__)
@@ -162,13 +163,25 @@ class AsyncLLMClient:
 
     async def _open(self, payload, headers):
         """Open the streamed response, retrying pre-body failures via tenacity."""
+        meter = active_meter.get()
+
+        async def open_attempt(body, request_headers):
+            if meter is not None:
+                meter.begin()
+            try:
+                return await self._attempt_open(body, request_headers)
+            except DeepSeekError as exc:
+                if meter is not None:
+                    meter.finish(exc.category)
+                raise
+
         wrapped = retry(
             stop=stop_after_attempt(self.config.max_retries + 1),
             wait=self._wait,
             retry=retry_if_exception(self._retryable),
             reraise=True,
             before_sleep=before_sleep_log(logger, logging.WARNING),
-        )(self._attempt_open)
+        )(open_attempt)
         return await wrapped(payload, headers)
     # -- public API ----------------------------------------------------------
 
@@ -214,6 +227,7 @@ class AsyncLLMClient:
                         finish_reason = choice["finish_reason"]
                     if item.get("usage"):
                         usage = item["usage"]
+                        receive_usage(token_usage(usage))
             except httpx.TimeoutException as exc:
                 category = "stream_read_timeout" if emitted else "first_byte_timeout"
                 raise DeepSeekError("DeepSeek stream timeout", category) from exc

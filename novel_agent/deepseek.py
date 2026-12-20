@@ -1,5 +1,6 @@
 import http.client, json, logging, os, re, socket, ssl, time, urllib.parse, urllib.request, urllib.error
 
+from .meter import ReceiptError, active_meter, receive_usage
 from .prompts import VERSION as PROMPT_VERSION
 
 logger=logging.getLogger(__name__)
@@ -47,12 +48,16 @@ class DeepSeekClient:
         body=json.dumps(payload,ensure_ascii=False).encode()
         request=urllib.request.Request(completion_url(self.config.base_url),body,{'Authorization':'Bearer '+api_key,'Content-Type':'application/json'})
         started=time.monotonic(); last=None
+        meter = active_meter.get()
         for attempt in range(self.config.max_retries+1):
+            if meter is not None:
+                meter.begin()
             try:
                 context=ssl.create_default_context(cafile=self.config.ca_bundle or None)
                 host=urllib.parse.urlparse(request.full_url).hostname
                 logger.info('deepseek request start host=%s attempt=%s model=%s thinking=%s stream=true',host,attempt+1,self.config.model,self.config.thinking)
                 data=self._request(request,body,context)
+                receive_usage(token_usage(data.get('usage')))
                 message=data['choices'][0]['message']
                 # R1 may include reasoning_content, but only content is the answer contract.
                 if not isinstance(message, dict) or not isinstance(message.get('content'), str):
@@ -61,8 +66,12 @@ class DeepSeekClient:
                 if not message.strip(): raise DeepSeekError('DeepSeek returned empty message.content','empty_content')
                 elapsed=round((time.monotonic()-started)*1000); logger.info('deepseek request succeeded status=200 duration_ms=%s',elapsed)
                 return message, {'model':self.config.model,'prompt_version':PROMPT_VERSION,**token_usage(usage),'duration_ms':elapsed,'request_status':'succeeded'}
+            except ReceiptError:
+                raise
             except Exception as exc:
                 last=exc if isinstance(exc,DeepSeekError) else self._classified_error(exc)
+                if meter is not None:
+                    meter.finish(last.category)
                 logger.warning('deepseek request failed category=%s status=%s attempt=%s duration_ms=%s',last.category,last.status or '-',attempt+1,round((time.monotonic()-started)*1000))
                 if attempt >= self.config.max_retries or last.category in (
                     "configuration", "http_400", "http_401", "http_404", "stream_interrupted",
@@ -143,7 +152,9 @@ class DeepSeekClient:
             # reasoning_content is deliberately ignored; only answer content is persisted.
             if isinstance(delta.get('content'),str): content.append(delta['content'])
             if choice.get('finish_reason') is not None: finish_reason=choice['finish_reason']
-            if item.get('usage'): usage=item['usage']
+            if item.get("usage"):
+                usage = item["usage"]
+                receive_usage(token_usage(usage))
         if not saw_done: raise DeepSeekError('DeepSeek stream interrupted before DONE','stream_interrupted')
         if finish_reason=='length': raise DeepSeekError('DeepSeek output truncated at max_tokens','output_truncated')
         return {'choices':[{'message':{'content':''.join(content)}}],'usage':usage}

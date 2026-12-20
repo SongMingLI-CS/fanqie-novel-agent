@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .config import ConfigError, checked_job_config, normalize_stages
@@ -11,6 +12,7 @@ from .deepseek import (
     validate_chapter_output,
 )
 from .exporters import export_chapter
+from .meter import ReceiptError, WritingMeter, receive_usage
 from .prompts import PromptManager
 from .resources import REFERENCE_FILES, reference_dir, resource_root
 from .reviewer import review
@@ -198,7 +200,18 @@ class NovelService:
         auto_export = bool(cfg.get('autoExportTxt', self.config.auto_export_txt))
         return {'stages': stages, 'targetWords': target_words, 'autoExportTxt': auto_export}
 
-    def _observe(self, job, usage, stage, index, error=None):
+    @contextmanager
+    def _writing_attempt(self, job, stage, index):
+        try:
+            with WritingMeter(self, job, stage, index) as meter:
+                yield meter
+        except ReceiptError as exc:
+            # The provider may have processed this request. Require explicit
+            # intervention instead of buying the same response automatically.
+            self.store.fail_job(job, "usage_receipt_unconfirmed", max_attempts=0)
+            raise StageAbort(False, "usage_receipt_unconfirmed") from exc
+
+    def _observe(self, job, usage, stage, index, error=None, *, meter=None):
         response = {
             **usage,
             "model": usage.get("model", self.config.model),
@@ -211,7 +224,10 @@ class NovelService:
                 for key in ("input_tokens", "output_tokens")
             ),
         }
-        self.store.record_response(job, response)
+        if meter is None:
+            self.store.record_response(job, response)
+        else:
+            meter.finish((error or "response_error") if error is not None else "")
         return {**response, "_recorded": True}
 
     def complete_structured(self, job, system, user, validate, ctx, stage=None):
@@ -219,21 +235,23 @@ class NovelService:
         for index in range(2):
             self.store.check_claim(job)
             message = user if index == 0 else user + "\n" + self.prompts.render("repair", {})
-            usage, raw = {}, None
-            try:
-                raw, usage = self.client.complete(system, message)
-                output = validate(parse_output(raw), ctx)
-            except DeepSeekError as exc:
-                detail = str(exc)
-                if first_failure:
-                    detail += "; first_response_summary=" + first_failure
-                self._observe(job, usage, stage, index, detail)
-                if raw is not None and index == 0:
-                    first_failure = response_summary(raw)
-                    continue
-                retry = self.store.fail_job(job, detail, 0 if index else self.config.max_job_attempts)
-                raise StageAbort(retry, detail) from exc
-            result = self._observe(job, usage, stage, index)
+            with self._writing_attempt(job, stage, index) as meter:
+                usage, raw = {}, None
+                try:
+                    raw, usage = self.client.complete(system, message)
+                    meter.receive(usage)
+                    output = validate(parse_output(raw), ctx)
+                except DeepSeekError as exc:
+                    detail = str(exc)
+                    if first_failure:
+                        detail += "; first_response_summary=" + first_failure
+                    self._observe(job, usage, stage, index, detail, meter=meter)
+                    if raw is not None and index == 0:
+                        first_failure = response_summary(raw)
+                        continue
+                    retry = self.store.fail_job(job, detail, 0 if index else self.config.max_job_attempts)
+                    raise StageAbort(retry, detail) from exc
+                result = self._observe(job, usage, stage, index, meter=meter)
             self.store.check_claim(job)
             return output, raw, result
 
@@ -283,6 +301,7 @@ class NovelService:
                     self._publish_delta(job, stage, chunk["text"])
                 elif chunk["type"] == "usage":
                     usage = chunk["usage"]
+                    receive_usage(usage)
             self._flush_delta(job, stage)
         finally:
             self._delta_buf = ""
@@ -296,21 +315,22 @@ class NovelService:
         for index in range(2):
             self.store.check_claim(job)
             message = user if index == 0 else user + "\n" + self.prompts.render("repair", {})
-            usage, raw = {}, None
-            try:
-                raw, usage = await self._stream_collect(job, system, message, stage)
-                output = validate(parse_output(raw), ctx)
-            except DeepSeekError as exc:
-                detail = str(exc)
-                if first_failure:
-                    detail += "; first_response_summary=" + first_failure
-                self._observe(job, usage, stage, index, detail)
-                if raw is not None and index == 0:
-                    first_failure = response_summary(raw)
-                    continue
-                retry = self.store.fail_job(job, detail, 0 if index else self.config.max_job_attempts)
-                raise StageAbort(retry, detail) from exc
-            result = self._observe(job, usage, stage, index)
+            with self._writing_attempt(job, stage, index) as meter:
+                usage, raw = {}, None
+                try:
+                    raw, usage = await self._stream_collect(job, system, message, stage)
+                    output = validate(parse_output(raw), ctx)
+                except DeepSeekError as exc:
+                    detail = str(exc)
+                    if first_failure:
+                        detail += "; first_response_summary=" + first_failure
+                    self._observe(job, usage, stage, index, detail, meter=meter)
+                    if raw is not None and index == 0:
+                        first_failure = response_summary(raw)
+                        continue
+                    retry = self.store.fail_job(job, detail, 0 if index else self.config.max_job_attempts)
+                    raise StageAbort(retry, detail) from exc
+                result = self._observe(job, usage, stage, index, meter=meter)
             self.store.check_claim(job)
             return output, raw, result
 

@@ -1034,6 +1034,18 @@ class Store:
 
     def record_repair_response(self, uid, usage, error):
         """A reply is billable even when validation or the later state update fails."""
+        self.update_reserved_usage(uid, usage, error)
+
+    def reserve_response(self, job, context):
+        """Commit before each send, checking ownership under the same writer lock."""
+        with self.tx():
+            self.check_claim(job)
+            return self._append_usage(job, {
+                **context, "request_status": "unknown", "usage_known": False,
+            })
+
+    def update_reserved_usage(self, uid, usage, error, *, pending=False):
+        """Accept a late receipt by its own id without granting any draft write rights."""
         def count(name):
             value = usage.get(name)
             return value if type(value) is int and 0 <= value < 2**63 else None
@@ -1045,7 +1057,7 @@ class Store:
                 "UPDATE usage SET model=COALESCE(?,model),input_tokens=?,output_tokens=?,duration_ms=?,"
                 "request_status=?,error=? WHERE id=? AND request_status='unknown'",
                 (usage.get("model"), prompt or 0, output or 0, count("duration_ms") or 0,
-                 "failed" if error else "succeeded", error, uid),
+                 "unknown" if pending else ("failed" if error else "succeeded"), error, uid),
             )
             if updated.rowcount:
                 self.db.execute("UPDATE usage_context SET usage_known=? WHERE usage_id=?", (int(known), uid))
