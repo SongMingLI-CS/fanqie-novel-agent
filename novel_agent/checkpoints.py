@@ -43,6 +43,20 @@ class CheckpointRepository:
 
     # -- runs ----------------------------------------------------------------
 
+    def change_preview(self, run_id, previous, updated, enabled):
+        """Retain stage memory only for the same verified generation inputs."""
+        with self.tx():
+            changed = self.db.execute(
+                "UPDATE run_inputs SET fingerprint=? WHERE run_id=? AND fingerprint=?",
+                (updated, run_id, previous),
+            )
+            if changed.rowcount != 1:
+                raise ValueError("generation_inputs_changed")
+            self.db.execute(
+                "UPDATE agent_runs SET auto_export_txt=?,updated_at=? WHERE id=?",
+                (int(enabled), now(), run_id),
+            )
+
     def find_run(self, job_id):
         row = self.db.execute(
             "SELECT * FROM agent_runs WHERE job_id=?", (job_id,)
@@ -99,7 +113,7 @@ class CheckpointRepository:
 
     def latest_memory(self, run_id):
         row = self.db.execute(
-            "SELECT memory FROM checkpoints WHERE run_id=? ORDER BY created_at DESC LIMIT 1",
+            "SELECT memory FROM checkpoints WHERE run_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (run_id,),
         ).fetchone()
         return row["memory"] if row else "{}"

@@ -123,6 +123,21 @@ class AgentPipeline:
         }
         return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
+    def _resume_compatible(self, repo, run, ctx, stages, auto_export, fingerprint):
+        if not run or not self.service.config.auto_resume or run["stages"] != list(stages):
+            return False
+        # The preview is rendered after review and never reaches a model prompt.
+        # Verify the full v2 fingerprint with the recorded option first, so old
+        # checkpoints and new retries retain exactly the same safety checks.
+        previous = run["auto_export_txt"]
+        if previous == auto_export:
+            return repo.compatible(run["id"], fingerprint)
+        original = self._fingerprint(ctx, stages, previous)
+        if not repo.compatible(run["id"], original):
+            return False
+        repo.change_preview(run["id"], original, fingerprint, auto_export)
+        return True
+
     def _make(self, name):
         return _STAGE_FACTORIES[name](self.service)
 
@@ -142,13 +157,7 @@ class AgentPipeline:
             run = None
 
         # New run, changed stage plan, or resume disabled -> start clean.
-        resume_ok = (
-            run is not None
-            and run["stages"] == list(stages)
-            and repo.compatible(run["id"], fingerprint)
-            and self.service.config.auto_resume
-        )
-        if run is None or not resume_ok:
+        if not self._resume_compatible(repo, run, ctx, stages, auto_export, fingerprint):
             run = repo.create_run(job, stages, target_words, auto_export, fingerprint)
             start = stages[0] if stages else None
         else:
@@ -240,13 +249,7 @@ class AgentPipeline:
                 return True
             run = None
 
-        resume_ok = (
-            run is not None
-            and run["stages"] == list(stages)
-            and repo.compatible(run["id"], fingerprint)
-            and service.config.auto_resume
-        )
-        if run is None or not resume_ok:
+        if not self._resume_compatible(repo, run, ctx, stages, auto_export, fingerprint):
             run = repo.create_run(job, stages, target_words, auto_export, fingerprint)
             start = stages[0] if stages else None
             emit(nid, run["id"], "agent.run", {"chapter": number, "status": "RUNNING"})

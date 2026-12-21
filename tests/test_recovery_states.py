@@ -50,6 +50,105 @@ class RecoveryStateTests(unittest.TestCase):
         store.db.execute("UPDATE jobs SET next_attempt_at=NULL WHERE id=?", (job['id'],))
         store.db.commit()
 
+    def test_preview_change_preserves_outline_and_updates_run(self):
+        for streaming in (False, True):
+            for before in (False, True):
+                with self.subTest(streaming=streaming, before=before):
+                    store, job, repo, run = self.scenario(streaming, max_attempts=1)
+                    rec = default_recording()
+                    store.set_job_config(job['id'], {'stages': rec.stages, 'autoExportTxt': before})
+                    run(InterruptAfterOutline(RuntimeError('controlled chapter crash')))
+                    self.assertEqual(store.get_job(job['id'])['status'], 'FAILED')
+                    first = repo.find_run(job['id'])
+                    self.assertEqual(repo.stage_states(first['id'])['outline'], 'DONE')
+                    store.create_job(job['novel_id'], 1, config={
+                        'stages': rec.stages, 'autoExportTxt': not before,
+                    })
+                    client = ReplayClient(Recording(rec.meta, rec.calls[1:]))
+                    run(client)
+                    self.assertEqual(len(client.calls), 2)
+                    self.assertEqual(store.get_job(job['id'])['status'], 'SUCCEEDED')
+                    current = repo.find_run(job['id'])
+                    self.assertEqual(current['created_at'], first['created_at'])
+                    self.assertEqual(current['auto_export_txt'], not before)
+                    previews = Path(store._path).parent / 'previews' / job['id']
+                    self.assertEqual(len(list(previews.glob('*.txt'))), int(not before))
+
+    def test_preview_change_after_last_checkpoint_needs_no_more_calls(self):
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                store, job, repo, run = self.scenario(streaming, max_attempts=1)
+                client = ReplayClient(default_recording())
+                config = Config(data_dir=Path(store._path).parent, max_job_attempts=1)
+                svc = NovelService(store, client, config, async_client=client, events=EventRepository(store))
+
+                def interrupted(*args, **kwargs):
+                    raise RuntimeError('interrupted before review')
+
+                svc.finalize = interrupted
+                (run_once_stream if streaming else run_once)(store, svc)
+                self.assertEqual(store.get_job(job['id'])['status'], 'FAILED')
+                first = repo.find_run(job['id'])
+                self.assertEqual(list(repo.stage_states(first['id']).values()), ['DONE'] * 3)
+                paid = store.db.execute('SELECT COUNT(*) FROM usage').fetchone()[0]
+                self.assertEqual(paid, 3)
+                store.create_job(job['novel_id'], 1, config={
+                    'stages': default_recording().stages, 'autoExportTxt': True,
+                })
+                resumed = ReplayClient(default_recording())
+                run(resumed)
+                self.assertEqual(len(resumed.calls), 0)
+                self.assertEqual(store.get_job(job['id'])['status'], 'SUCCEEDED')
+                self.assertEqual(store.db.execute('SELECT COUNT(*) FROM usage').fetchone()[0], paid)
+                self.assertTrue(repo.find_run(job['id'])['auto_export_txt'])
+                self.assertTrue(store.chapter(job['novel_id'], 1)['content'])
+
+    def test_generation_change_still_recomputes_outline(self):
+        for streaming in (False, True):
+            for change in ('target', 'bible', 'missing_fingerprint'):
+                with self.subTest(streaming=streaming, change=change):
+                    store, job, repo, run = self.scenario(streaming, max_attempts=1)
+                    run(InterruptAfterOutline(RuntimeError('controlled chapter crash')))
+                    rec = default_recording()
+                    config = {'stages': rec.stages, 'autoExportTxt': True}
+                    if change == 'target':
+                        config['targetWords'] = 1000
+                    if change == 'bible':
+                        store.update_bible(job['novel_id'], {**rec.novel['storyBible'], 'mainline': 'revised'})
+                    if change == 'missing_fingerprint':
+                        with store.tx():
+                            store.db.execute('DELETE FROM run_inputs')
+                    store.create_job(job['novel_id'], 1, config=config)
+                    client = ReplayClient(rec)
+                    run(client)
+                    self.assertEqual(len(client.calls), 3)
+                    self.assertEqual(repo.find_run(job['id'])['status'], 'SUCCEEDED')
+
+    def test_stage_memory_prefers_last_commit_when_times_tie(self):
+        store, job, repo, run = self.scenario(False)
+        rid = repo.create_run(job, ['outline', 'chapter', 'polish'], 0, False)['id']
+        for step in ('outline', 'chapter', 'polish'):
+            repo.mark_stage_started(rid, step)
+            repo.mark_stage_done(rid, step, {}, json.dumps({'last': step}))
+        with store.tx():
+            store.db.execute("UPDATE checkpoints SET created_at='2026-01-01T00:00:00Z' WHERE run_id=?", (rid,))
+        self.assertEqual(json.loads(repo.latest_memory(rid)), {'last': 'polish'})
+
+    def test_repeated_preview_switch_and_failed_compare_preserve_metadata(self):
+        store, job, repo, run = self.scenario(False)
+        rid = repo.create_run(job, ['outline', 'chapter'], 0, False, 'first')['id']
+        repo.mark_stage_started(rid, 'outline')
+        repo.mark_stage_done(rid, 'outline', {}, '{"outline": {}}')
+        repo.change_preview(rid, 'first', 'second', True)
+        with self.assertRaisesRegex(ValueError, 'generation_inputs_changed'):
+            repo.change_preview(rid, 'first', 'third', False)
+        self.assertTrue(repo.compatible(rid, 'second'))
+        self.assertTrue(repo.get_run(rid)['auto_export_txt'])
+        repo.change_preview(rid, 'second', 'first', False)
+        self.assertTrue(repo.compatible(rid, 'first'))
+        self.assertFalse(repo.get_run(rid)['auto_export_txt'])
+        self.assertEqual(repo.latest_memory(rid), '{"outline": {}}')
+
     def test_unexpected_crash_is_visible_on_run_and_stage(self):
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
