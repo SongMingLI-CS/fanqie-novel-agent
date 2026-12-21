@@ -91,7 +91,7 @@ function CreateNovelDialog() {
 
 export function AppShell({ children }: { children: (page: PageKey) => ReactNode }) {
   const { page, navigate } = useHashRoute()
-  const { novels, novel, selectNovel, refresh, error, clearError, refreshing, loading, chapters, eventConnection } = useWorkspace()
+  const { novels, novel, selectNovel, refresh, error, clearError, refreshing, loading, chapters, eventConnection, usageStatus } = useWorkspace()
   const { mode } = useTheme()
 
   return (
@@ -104,7 +104,7 @@ export function AppShell({ children }: { children: (page: PageKey) => ReactNode 
               <SelectTrigger className="w-full bg-card"><SelectValue placeholder="选择小说项目" /></SelectTrigger>
               <SelectContent>{novels.map((item) => <SelectItem key={item.id} value={item.id}>{item.title}</SelectItem>)}</SelectContent>
             </Select>
-            <div className="mt-2"><CreateNovelDialog /></div>
+            {eventConnection !== 'unauthorized' && <div className="mt-2"><CreateNovelDialog /></div>}
           </div>
         </SidebarHeader>
         <SidebarContent>
@@ -129,11 +129,15 @@ export function AppShell({ children }: { children: (page: PageKey) => ReactNode 
           <SidebarTrigger className="-ml-2" />
           <span className="topbar-title">{primaryNav.find((item) => item.key === page)?.label ?? (page === 'settings' ? '设置' : '概览')}</span>
           <span className="topbar-spacer" />
-          <span className="topbar-meta"><span className={`size-1.5 rounded-full ${refreshing ? 'bg-amber-500' : 'bg-emerald-600'}`} />{loading ? '正在同步' : refreshing ? '更新中' : '数据已同步'}</span>
+          <span className="topbar-meta"><span className={`size-1.5 rounded-full ${refreshing ? 'bg-amber-500' : 'bg-emerald-600'}`} />{eventConnection === 'unauthorized' ? '请重新连接' : loading ? '正在同步' : refreshing ? '更新中' : usageStatus === 'unavailable' ? '当前用量暂不可用' : '工作区已同步'}</span>
           <span className="topbar-meta"><Sparkles className="size-3.5" />{novel?.title ?? '尚未选择项目'}</span>
         </header>
         {error && <div className="mx-4 mt-3"><Card className="error-banner"><CircleHelp className="mt-0.5 size-4 shrink-0" /><div className="min-w-0 flex-1"><strong>{error.title}</strong><div className="mt-1 text-sm">{error.message}</div>{error.fix && <div className="mt-1 text-xs opacity-80">{error.fix}</div>}</div><Button variant="ghost" size="sm" onClick={clearError}>关闭</Button></Card></div>}
-        <div className="workspace-content">{children(page)}</div>
+        <div className="workspace-content" key={eventConnection === 'unauthorized' ? 'locked' : 'active'}>
+          {eventConnection === 'unauthorized' && page !== 'settings'
+            ? <div className="page-pad" role="alert">访问凭证已失效。<Button variant="link" onClick={() => navigate('settings')}>重新连接</Button></div>
+            : children(page)}
+        </div>
       </SidebarInset>
     </SidebarProvider>
   )

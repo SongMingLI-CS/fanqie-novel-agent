@@ -126,7 +126,7 @@ export const chaptersApi = {
 
 export const opsApi = {
   metrics: () => api.get<OpsMetrics>('/ops/metrics'),
-  usage: (days = 14) => api.get<UsageDay[]>(`/ops/usage?days=${days}`),
+  usage: (days = 14, signal?: AbortSignal) => api.get<UsageDay[]>(`/ops/usage?days=${days}`, signal),
   audit: (options: { limit?: number; action?: string; novelId?: string } = {}) => {
     const params = new URLSearchParams()
     params.set('limit', String(options.limit ?? 100))

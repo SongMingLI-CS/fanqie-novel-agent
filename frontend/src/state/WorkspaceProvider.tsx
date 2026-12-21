@@ -15,7 +15,7 @@ import { useNovelEvents, type EventConnection } from '@/hooks/useNovelEvents'
 import { WorkspaceContext, type WorkspaceContextValue, type WorkspaceSnapshot } from './WorkspaceContext'
 
 const emptySnapshot: WorkspaceSnapshot = {
-  novels: [], novel: null, chapters: [], jobs: [], usage: [], run: null,
+  novels: [], novel: null, chapters: [], jobs: [], usage: [], usageStatus: 'idle', run: null,
 }
 
 function readSelectedNovel(): string | null {
@@ -46,11 +46,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const selectedNovelRef = useRef(selectedNovelId)
   const refreshPromiseRef = useRef<Promise<void> | null>(null)
   const requestRef = useRef<AbortController | null>(null)
+  const usageRef = useRef<AbortController | null>(null)
+  const rejectedRef = useRef(false)
   const chapterRef = useRef<string | null>(null)
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const activeRef = useRef(false)
 
   const abandonRequest = useCallback(() => {
+    usageRef.current?.abort()
     requestRef.current?.abort()
     requestRef.current = null
     refreshPromiseRef.current = null
@@ -74,8 +77,57 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setRefreshing(false)
   }, [])
 
+  const rejectSession = useCallback((reason: unknown) => {
+    rejectedRef.current = true
+    abandonRequest()
+    clearWorkspace()
+    storeToken('')
+    setTokenState('')
+    setLoading(false)
+    setEventConnection('unauthorized')
+    setError(explainError(reason))
+  }, [abandonRequest, clearWorkspace])
+
+  // Keep a single optional request across same-book polls. A new selection,
+  // a new session or a timeout retires its identity even if fetch ignores abort.
+  const loadUsage = useCallback((novelId: string) => {
+    if (usageRef.current) return
+    const controller = new AbortController()
+    usageRef.current = controller
+    const current = () => usageRef.current === controller && selectedNovelRef.current === novelId
+    const publish = (usage: WorkspaceSnapshot['usage'] | null) => {
+      if (!current()) return
+      setSnapshot((prev) => prev.novel?.id === novelId
+        ? { ...prev, usage: usage ?? [], usageStatus: usage === null ? 'unavailable' : 'ready' }
+        : prev)
+    }
+    const timer = setTimeout(() => {
+      publish(null)
+      controller.abort()
+    }, 10000)
+    const release = () => {
+      clearTimeout(timer)
+      if (usageRef.current === controller) usageRef.current = null
+    }
+    controller.signal.addEventListener('abort', release, { once: true })
+    void (async () => {
+      try {
+        const rows = await novelsApi.usage(novelId, controller.signal)
+        publish(Array.isArray(rows) && rows.every((row) => row && typeof row === 'object'
+          && Number.isInteger(row.input_tokens) && row.input_tokens >= 0
+          && Number.isInteger(row.output_tokens) && row.output_tokens >= 0) ? rows : null)
+      } catch (reason) {
+        if (!current()) return
+        if ((reason as { status?: number })?.status === 401) rejectSession(reason)
+        else publish(null)
+      } finally {
+        release()
+      }
+    })()
+  }, [rejectSession])
+
   const selectNovel = useCallback((novelId: string) => {
-    if (novelId === selectedNovelRef.current) return
+    if (rejectedRef.current || novelId === selectedNovelRef.current) return
     abandonRequest()
     setSnapshot((prev) => ({ ...emptySnapshot, novels: prev.novels }))
     streamRef.current = null
@@ -103,6 +155,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refresh = useCallback((options: { quiet?: boolean } = {}) => {
+    if (rejectedRef.current) return Promise.resolve()
     if (refreshPromiseRef.current) return refreshPromiseRef.current
     const controller = new AbortController()
     requestRef.current = controller
@@ -114,6 +167,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (signal.aborted) return
         let novelId = selectedNovelRef.current
         if (!novelId || !novels.some((novel) => novel.id === novelId)) {
+          usageRef.current?.abort()
+          setSnapshot(emptySnapshot)
           novelId = novels[0]?.id ?? null
           selectedNovelRef.current = novelId
           setSelectedNovelId(novelId)
@@ -135,11 +190,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           setError(null)
           return
         }
-        const [novel, chapters, jobs, usage, run] = await Promise.all([
+        const [novel, chapters, jobs, run] = await Promise.all([
           novelsApi.get(novelId, signal),
           novelsApi.chapters(novelId, { light: true, limit: 500 }, signal),
           novelsApi.jobs(novelId, signal),
-          novelsApi.usage(novelId, signal),
           novelsApi.latestRun(novelId, signal),
         ])
         if (signal.aborted || novel.id !== selectedNovelRef.current) return
@@ -164,12 +218,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }
         }
         if (signal.aborted || novel.id !== selectedNovelRef.current) return
-        setSnapshot({ novels, novel, chapters: visible, jobs, usage, run })
+        setSnapshot({ novels, novel, chapters: visible, jobs, usage: [], usageStatus: 'loading', run })
         setError(null)
+        loadUsage(novelId)
       } catch (nextError) {
         if (!signal.aborted) {
-          if ((nextError as { status?: number })?.status === 401) clearWorkspace()
-          setError(explainError(nextError))
+          if ((nextError as { status?: number })?.status === 401) rejectSession(nextError)
+          else setError(explainError(nextError))
         }
       } finally {
         if (!signal.aborted) {
@@ -185,7 +240,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
     })
     return refreshPromiseRef.current
-  }, [selectChapter, clearWorkspace])
+  }, [selectChapter, loadUsage, rejectSession])
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current) return
@@ -234,12 +289,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       void refresh({ quiet: true })
     },
     onConnectionChange: (connection, streamError) => {
-      setEventConnection(connection)
-      if (streamError?.status === 401) {
-        abandonRequest()
-        clearWorkspace()
-        setError(explainError(streamError))
-      }
+      if (rejectedRef.current) return
+      if (streamError?.status === 401) rejectSession(streamError)
+      else setEventConnection(connection)
     },
   })
 
@@ -279,6 +331,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const setToken = useCallback((nextToken: string) => {
     const clean = nextToken.trim()
+    rejectedRef.current = false
     abandonRequest()
     clearWorkspace()
     storeToken(clean)
@@ -288,7 +341,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     void refresh({ quiet: true })
   }, [refresh, abandonRequest, clearWorkspace])
 
-  const notifyError = useCallback((nextError: unknown) => setError(explainError(nextError)), [])
+  const notifyError = useCallback((nextError: unknown) => {
+    if ((nextError as { status?: number })?.status === 401) rejectSession(nextError)
+    else setError(explainError(nextError))
+  }, [rejectSession])
   const clearError = useCallback(() => setError(null), [])
 
   const value = useMemo<WorkspaceContextValue>(() => ({

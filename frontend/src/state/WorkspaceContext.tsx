@@ -9,6 +9,7 @@ export type WorkspaceSnapshot = {
   chapters: ChapterSummary[]
   jobs: Job[]
   usage: UsageRecord[]
+  usageStatus: 'idle' | 'loading' | 'ready' | 'unavailable'
   run: AgentRun | null
 }
 
