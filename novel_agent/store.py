@@ -184,7 +184,7 @@ class Store:
             (nid, nid, _KEEP_BIBLE_VERSIONS - 1),
         )
 
-    def _sync_bible(self, conn, nid, bible):
+    def _sync_bible(self, conn, nid, bible, *, retain_omitted=False):
         mappings = (
             ('characters', 'characters'),
             ('world_rules', 'worldRules'),
@@ -192,6 +192,11 @@ class Store:
             ('foreshadowing', 'foreshadowing'),
         )
         for table, key in mappings:
+            # Unversioned clients historically keep omitted collections in
+            # the index. An explicit empty list always clears the collection.
+            if retain_omitted and key not in bible:
+                continue
+            conn.execute(f"DELETE FROM {table} WHERE novel_id=?", (nid,))
             values = bible.get(key, []) or []
             for index, item in enumerate(values):
                 item = item if isinstance(item, dict) else {'value': item}
@@ -305,7 +310,7 @@ class Store:
                 "INSERT INTO story_bibles VALUES (?,?,?,?)",
                 (nid, version, dumps(content), now()),
             )
-            self._sync_bible(conn, nid, content)
+            self._sync_bible(conn, nid, content, retain_omitted=expected_version is None)
             conn.execute(
                 "UPDATE novels SET story_bible_version=?,updated_at=? WHERE id=?",
                 (version, now(), nid),
