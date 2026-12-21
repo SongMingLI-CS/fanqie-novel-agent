@@ -195,6 +195,28 @@ def parse_output(text):
         raise DeepSeekError('model returned invalid chapter JSON')
 
 
+def _validate_chapter_metadata(value):
+    """Reject values that would fail later, while a structured retry is still possible."""
+    if value.get('summary') is not None and not isinstance(value['summary'], str):
+        raise DeepSeekError('chapter summary must be text')
+    for change in value['stateChanges']:
+        if isinstance(change, dict):
+            for field in ('character', 'rule'):
+                if change.get(field) is not None and not isinstance(change[field], str):
+                    raise DeepSeekError('chapter stateChanges.' + field + ' must be text')
+    for event in value['eventsIntroduced']:
+        if isinstance(event, dict) and isinstance(event.get('key'), (list, dict)):
+            raise DeepSeekError('chapter eventsIntroduced key must be scalar')
+    for field in ('foreshadowingAdded', 'foreshadowingResolved'):
+        for item in value[field]:
+            key = item.get('key') if isinstance(item, dict) else item
+            if isinstance(key, (list, dict)):
+                raise DeepSeekError('chapter ' + field + ' key must be scalar')
+            # Manual registration accepts shorthand strings and keyed objects.
+            if field == 'foreshadowingAdded' and (not isinstance(item, (str, dict)) or not key):
+                raise DeepSeekError('chapter foreshadowingAdded requires a string or keyed object')
+
+
 def validate_chapter_output(value, chapter_number):
     required=('chapterNumber','title','chapterGoal','beats','content','charactersUsed','eventsIntroduced','foreshadowingAdded','foreshadowingResolved','stateChanges','nextChapterHook','warnings')
     if not isinstance(value, dict): raise DeepSeekError('model chapter JSON must be an object')
@@ -206,6 +228,7 @@ def validate_chapter_output(value, chapter_number):
     arrays=tuple(key for key in required if key not in strings and key != 'chapterNumber')
     if any(not isinstance(value[key], list) for key in arrays): raise DeepSeekError('chapter collection fields must be arrays')
     if any(not value[key].strip() for key in ('title','chapterGoal','content')): raise DeepSeekError('chapter title, goal and content must be non-empty')
+    _validate_chapter_metadata(value)
     return value
 
 

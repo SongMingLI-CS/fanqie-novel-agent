@@ -114,9 +114,13 @@ def review(output, bible, recent, target_words=0):
             warnings.append('unregistered_character:' + item['character'])
         if isinstance(item, dict) and item.get('rule') and item['rule'] not in known_world_rules:
             blocking.append('unauthorized_world_rule:' + item['rule'])
-    known_events={e.get('key') for e in bible.get('timeline',[]) if isinstance(e,dict)}
-    for event in output.get('eventsIntroduced',[]):
-        if isinstance(event,dict) and event.get('key') in known_events: blocking.append('timeline_event_redefinition:'+event['key'])
+    # Two descriptions without an identifier do not refer to the same event.
+    known_events = {e['key'] for e in bible.get('timeline', [])
+                    if isinstance(e, dict) and isinstance(e.get('key'), (str, int, float))}
+    for event in output.get('eventsIntroduced', []):
+        key = event.get('key') if isinstance(event, dict) else None
+        if key in known_events:
+            blocking.append('timeline_event_redefinition:' + str(key))
     open_foreshadowing={f.get('key') for f in bible.get('foreshadowing',[]) if isinstance(f,dict) and f.get('status','OPEN')=='OPEN'}
     for key in output.get('foreshadowingResolved',[]):
         value=key.get('key') if isinstance(key,dict) else key
