@@ -6,3 +6,6 @@ __pycache__/
 data/
 logs/
 *.egg-info/
+/output/playwright/
+/frontend/.playwright-cli/
+.vite/

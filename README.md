@@ -24,6 +24,65 @@ novel-agent-ops       # stats / backup / vacuum
 
 打开 <http://127.0.0.1:8787>（监听地址/端口由 `NOVEL_HOST`/`NOVEL_PORT` 控制；`NOVEL_PORT=0` 表示随机空闲端口，进程会在 stdout 打印 `NOVEL_AGENT_LISTENING host:port`）。首次创建小说时会读取 `.agents/skills/novel-writer/references/` 下的四份 Skill 参考文件并保存初始 StoryBible 版本。
 
+### 数据库持久化位置
+
+从源码或可编辑安装运行时，默认数据库位于仓库的 `data/novel.sqlite3`，导出文件也保存在 `data/`。该路径由源码位置决定，切换启动目录不会改变它。使用独立 wheel 安装时，默认目录是当前用户的 `~/.novel-agent/data/`。仓库已忽略运行数据目录。
+
+如需把数据放到另一个持久化卷，可设置 `NOVEL_DATA_DIR`，server 和 worker 必须使用相同目录：
+
+```powershell
+$env:NOVEL_DATA_DIR = 'F:\NovelAgentData'
+python -m novel_agent.server
+```
+
+macOS/Linux：
+
+```bash
+export NOVEL_DATA_DIR=/mnt/data/novel-agent
+python -m novel_agent.server
+```
+
+不设置该变量时无需额外配置。设置自定义目录不会自动搬迁旧数据库；切换目录前应先用 `novel-agent-ops backup` 备份并按需复制数据库及其 SQLite WAL 文件。
+
+### React 前端开发与构建
+
+新工作台源码位于 `frontend/`，旧版 `static/` 保留为回退界面。开发时分别启动 Python API 服务、负责执行写作任务的 Worker 和 Vite 前端；Vite 将 API、健康检查代理到本地后端：
+
+```powershell
+python -m pip install -e .
+# 终端 1：API 服务
+python -m novel_agent.server
+# 终端 2：写作 Worker
+python -m novel_agent.worker
+# 终端 3：前端开发服务器
+cd frontend
+npm ci
+npm run dev
+```
+
+首次生成内容前，先把仓库根目录的 `.env.example` 复制为 `.env`，并填写有效的 `DEEPSEEK_API_KEY`；如果配置了 `NOVEL_AUTH_TOKEN`，打开工作台后在“设置”中填写同一个访问凭证。未配置模型密钥时，工作台会如实显示配置错误，生成任务无法完成。
+
+macOS/Linux 将上述 Python 命令中的 `python` 替换为 `python3`（如果系统的 `python` 已指向 Python 3，也可直接使用）；前端仍执行 `cd frontend`、`npm ci` 和 `npm run dev`。开发页面默认地址为 <http://localhost:5190>。此端口与常用的 Vite `5173` 默认端口错开，且启用严格端口模式；如后端地址不是 `127.0.0.1:8787`，在启动 Vite 前设置 `VITE_API_TARGET`。
+
+生产构建和启动：
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
+# 终端 1：API 服务
+python -m novel_agent.server
+# 终端 2：写作 Worker
+python -m novel_agent.worker
+```
+
+构建资源输出到 `frontend/dist`；Python 服务优先使用显式 `NOVEL_STATIC_DIR`，其次使用 `frontend/dist`，未构建时回退到旧 `static/`。新前端使用 hash 路由（`#/write` 等），适配当前 Python 静态路由，无需 SPA History fallback。
+
+回退时在启动 API 的终端显式设置 `NOVEL_STATIC_DIR` 为仓库 `static/` 的绝对路径，再重启 server 即可提供旧界面。例如 PowerShell：`$env:NOVEL_STATIC_DIR = (Resolve-Path .\static).Path`。SQLite 数据位于 `data/`；切换前端无需移动构建文件或数据库。Windows、macOS 和 Linux 的 Python 启动方式一致。
+
+前端检查：`npm run typecheck`、`npm run lint`、`npm test`、`npm run build`。浏览器验收需先安装 Playwright Chromium（`npx playwright install chromium`），再运行 `npm run e2e`；E2E 使用系统临时目录里的独立数据库和测试 token，不会读取或修改 `data/novel.sqlite3`。
+
 ### 运维接口与优雅退出
 
 - 健康检查（无需鉴权）：`GET /healthz` 存活探测恒返回 200；`GET /readyz` 就绪探测会额外对 SQLite 执行 `SELECT 1`，数据库不可用时返回 503 `store_unavailable`。
@@ -45,6 +104,9 @@ novel-agent-ops       # stats / backup / vacuum
 - **Prompt 治理**：所有提示词提取到仓库 `prompts/*.md`（`system.md` / `request.md` / `repair.md` / `outline.md` / `chapter.md` / `polish.md`），由 `novel_agent/prompts.py` 的 `PromptManager` 统一加载、渲染与占位符校验，并写入 `usage.prompt_version`（`novel-writer@2`）以追踪每次调用使用的提示词版本。
 - **检查点与恢复**：每完成一个 Agent 节点即在一个事务中把上下文/记忆写入 `agent_runs` / `agent_stages` / `checkpoints` 三张表。worker/服务重启后，`NOVEL_AUTO_RESUME=true`（默认）时，中断的任务会从**最后一个未完成节点继续**，已完成节点不再重复调用模型（不重复计费）。数据存取统一走 `novel_agent/checkpoints.py` 的 `CheckpointRepository`（DAO，复用每线程独立连接 + `BEGIN IMMEDIATE` 的线程安全模型）。
 - 诚实边界：单次模型调用内部不做 token 级续接（生成式模型无法安全续写）；安全恢复粒度是一个已完成并落检查点的节点。
+- 重试状态：捕获模型或执行异常后，未耗尽尝试次数的任务和 run 显示 `PENDING`，失败阶段显示 `FAILED` 并保留原因；耗尽次数显示 `FAILED`。工作流页可手动重试失败任务。`NOVEL_AUTO_RESUME=false` 会重建同一任务的阶段记忆、从头调用模型；审核不通过后手动重试会重新生成草稿。成功恢复时清除旧错误。
+- `run=SUCCEEDED` 表示模型阶段执行完成；如果随后的内容审查不通过，章节和 job 仍会是 `FAILED`，应查看审查问题并修订或重试，不能把 run 成功等同内容已获批准。
+- 进程突然退出时，正在运行的任务需要等待 `locked_until` 租约过期后才会被重新领取（默认 `NOVEL_JOB_TIMEOUT=900` 秒）；启动 worker 不代表立即续跑。尚未落盘的节点可能重新调用模型；已提交检查点才是恢复边界。
 - 新增 API：`GET /api/novels/<id>/runs/latest` 返回最近一次 run 及其阶段状态；`POST /api/novels/<id>/chapters/generate` 与 `continue` 可携带 `config`（`stages` / `targetWords` / `autoExportTxt`）。
 
 ## 异步模型调用与实时流式
@@ -57,6 +119,17 @@ novel-agent-ops       # stats / backup / vacuum
 - **前端逐字打印**：控制台在正文阶段完成后用打字机效果逐字揭示 `llm.text` 内容；阶段切换、token 接收计数由事件流实时驱动（失败自动回退轮询）。
 
 ## 无 Key 演示：录制与回放（demo）
+
+完整的隔离演示（HTTP 提交 → Worker 完成大纲 → 注入异常 → 重开数据库恢复 → SSE 与游标续读 → 审查 → 人工批准动作 → TXT 导出）：
+
+```powershell
+python -m pip install -e .
+python -m novel_agent.workflow_demo --out-dir output/audit-demo-001
+```
+
+`out-dir` 必须不含已有 `novel.sqlite3`；重复运行请指定新目录。该命令不加载 `.env`，不连接模型，使用明确标注为 `offline_fixture` 的内置固定文本；人工批准由演示调用批准 API，不能等同人工阅读验收。它运行真实 HTTP/SSE、SQLite、Worker 领取与重试逻辑，保存 `result.json`、`events.json`、数据库与 `exports/*.txt`。异常堆栈是主动注入的恢复场景；末尾成功摘要应显示 `chapterStatus=EXPORTED`、`resumedModelCalls=2` 和 `sseResumeVerified=true`。这不是性能测试或真实模型质量评测。
+
+真实模型启动方式仍是上文独立 API、Worker 与前端流程；配置密钥后新建小说、编辑 Story Bible、选择阶段并生成，在工作流页查看 SSE/阶段与失败原因。完成后在章节页审查、批准、导出；人工发布仍由用户在目标平台完成。回放与真实模型结果不得混用。
 
 演示链路复用**真实生产路径**（`service.process_stream` 流水线 + `events` 表 + SSE
 端点 + 前端打字机），只是把模型换成一个**确定性回放器**，全程不需要
@@ -116,18 +189,17 @@ make build
 
 ## 前端
 
-前端已重构为三文件：`static/index.html`（骨架）+ `static/app.css`（设计令牌与样式）+ `static/app.js`（逻辑）。采用宽屏双栏布局：
+2026-10-18 的迁移记录显示，当时 React 工作台仍在开发分支，类型检查、构建、单测和一条浏览器验收已执行；旧 `static/` 仍存在。上述证据覆盖具体用例，不能视为所有功能已完成迁移或已部署。后端恢复的故障注入演示与浏览器章节验收是两项独立检查；尚未在浏览器中验证真实模型中断后重新连接的完整操作。实际命令、结果与剩余事项见 [本次审查记录](docs/2026-10-18-audit.md)。
 
-- **左侧栏**：小说选择、生成参数（写作流程单选 + 目标字数）、**Agent 状态时间线**（大纲设计 → 正文撰写 → 润色，彩色 Badge + 脉冲动画 + 当前节点 Spinner）、章节列表、任务/用量看板、StoryBible 编辑。
-- **右侧主区**：选中章节的沉浸式阅读排版（衬线字体、行高 1.95、居中 44em 阅读栏、段落缩进与间距），正文/梗概/审查结果分区展示，章节操作（编辑/审查/批准/导出/发布/删除重写/重试）内联呈现。
-- **状态指示**：顶部细进度条 + 当前节点 Spinner，Agent 调用模型期间由轮询驱动；断网/缺 Key/401 等以顶部横幅醒目提示修复步骤。深浅色主题跟随系统并可手动切换。
-- **实时流式**：通过 `GET /api/events` 的 SSE 长连接，生成期间左侧 Agent 时间线实时流转，右侧在正文阶段完成后用打字机逐字揭示内容（闪烁光标）；连接断开后用事件游标自动续读，失败则回退轮询。
-- **草稿版本历史 / 差异 / 回滚**：每版草稿（含审查结果）一直留档在 `chapter_drafts`，阅读区「📑 历史」可预览任意版本、与当前稿逐行对比（红/绿差异）并回滚（生成新版本、需重新审查；已发布章节锁定）。
-- **生成过程回放**：「🎞 回放」按 SSE 原序重现该章最近一次生成的 `agent.stage / llm.delta / llm.text / chapter.ready` 事件，含正文打字机效果（数据来自 `GET /api/novels/<id>/chapters/<n>/timeline`）。
+当前新工作台使用 React、TypeScript、Vite、Tailwind CSS、shadcn/ui 源码组件和 Lucide Icons，源码在 `frontend/`；原生 HTML/CSS/JavaScript 版本继续保留于 `static/`，可按上文方式回退。亮色采用暖白与淡香槟金，暗色采用石墨灰；支持浅色、深色和跟随系统。桌面创作页由章节目录、正文阅读/编辑区和真实 Agent 工作流侧栏组成，并支持专注模式。
 
-后端对应新增：`GET /api/chapters/<id>/history`、`POST /api/chapters/<id>/rollback`、`GET /api/novels/<id>/chapters/<n>/timeline`（均受鉴权保护）。CI：`.github/workflows/tests.yml` 在 ubuntu/windows × Python 3.12/3.13 矩阵跑全量单测。
+- 概览、章节创作、Agent 工作流、Story Bible、版本历史、任务用量和设置按页面组织，导航可折叠。
+- 小说选择/新建、章节搜索与按需加载、目标字数与阶段配置、继续/暂停/取消、正文编辑、人工审查与批准、章节/整本导出、人工发布确认、版本差异和回滚均连接现有 API。
+- SSE 事件在工作区级状态中续接并更新阶段时间线；生成正文支持逐字显示和按章节回放。正文与 Story Bible 未保存内容不会被轮询覆盖。
+- Story Bible 保留 JSON 和字段表单两种编辑方式；服务端拒绝的操作会显示原因，危险操作有确认步骤。
+- 前端通过 Bearer Token 调用受保护 API；缺少配置、鉴权失败和请求错误均显示真实错误，不生成演示数据。
 
-后端接口未变（新增的 `runs/latest` 与 `config` 为可选增量）；若生成失败，先在页面顶部横幅确认是否为「缺少 DeepSeek API Key」后再排查模型/网络问题。
+后端对应接口包含 `GET /api/chapters/<id>/history`、`POST /api/chapters/<id>/rollback`、`GET /api/novels/<id>/chapters/<n>/timeline` 与 `GET /api/novels/<id>/runs/latest`，均按既有服务端鉴权规则执行。CI：`.github/workflows/tests.yml` 在 ubuntu/windows × Python 3.12/3.13 矩阵跑全量单测。
 
 ## 近期增强
 
